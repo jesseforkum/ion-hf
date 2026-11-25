@@ -21,6 +21,9 @@ fn net_note(tx: bool, code: usize, wave: Wave, frames: usize, snr_db: Option<f32
         secs,
         calls: None,
         reported_db: None,
+        at: f64::NAN,
+        frames: frames as u32,
+        heard: None,
     }
 }
 
@@ -249,6 +252,9 @@ impl NetNode {
                 secs: out.len() as f64 / FS,
                 calls: None,
                 reported_db: None,
+                at: now,
+                frames: 0,
+                heard: None,
             });
             return Some(out);
         }

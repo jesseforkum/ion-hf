@@ -224,6 +224,62 @@ fn ion_connects_to_the_loop_station_and_chats() {
     assert!(ok, "Stop did not unkey the CW ID");
 }
 
+/// A link leaves its record: the start, bursts both ways with the
+/// receiver's measurements, and the totals; `session::report` reads it.
+#[test]
+fn a_link_leaves_its_record() {
+    use crate::session::{self, Rec};
+    let dir = std::env::temp_dir().join(format!("ionhf-session-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut rig = Rig::new();
+    let h = rig.ion();
+    h.cmds.send(IonCmd::Record(Some(dir.clone()))).unwrap();
+    h.cmds.send(IonCmd::Connect("LOOP".into())).unwrap();
+    let text = b"the quick brown fox 0123456789
+"
+    .repeat(40);
+    h.cmds.send(IonCmd::Send(text.clone())).unwrap();
+    let ok = rig.run_until(Duration::from_secs(120), |r| r.ion_rx.len() >= text.len());
+    assert!(ok, "got {} bytes; notes {:?}", rig.ion_rx.len(), rig.ion_notes);
+    h.cmds.send(IonCmd::Disconnect).unwrap();
+    let ok = rig.run_until(Duration::from_secs(30), |r| {
+        r.ion_notes.iter().any(|n| n.contains("session record"))
+    });
+    assert!(ok, "no record; notes {:?}", rig.ion_notes);
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let recs = session::read(&files[0]).unwrap();
+    assert!(matches!(&recs[0], Rec::Start(s) if s.call == CALL && s.set.contains_key("gear")));
+    assert!(matches!(recs.last(), Some(Rec::End(e)) if e.bytes_acked >= text.len() as u64 && e.peer == "LOOP"));
+    let bursts: Vec<_> = recs
+        .iter()
+        .filter_map(|r| match r {
+            Rec::Burst(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        bursts.iter().any(|b| b.tx && b.what.starts_with("CONREQ")),
+        "the call is in it"
+    );
+    let sent = bursts
+        .iter()
+        .filter(|b| b.tx && b.level.is_some() && b.frames > 0)
+        .count();
+    assert!(sent > 0, "data bursts sent");
+    let heard: Vec<_> = bursts.iter().filter(|b| !b.tx && b.level.is_some()).collect();
+    assert!(!heard.is_empty(), "data bursts heard");
+    for b in &heard {
+        assert!(b.frames > 0 && b.secs > 0.0 && b.snr_db.is_some(), "{b:?}");
+        assert!(b.rms.is_some_and(|v| v > 0.0) && b.peak.is_some(), "{b:?}");
+    }
+    assert!(heard.iter().any(|b| b.freq_hz.is_some()), "an OFDM burst's offset");
+    let table = session::report(&files).unwrap();
+    println!("{table}");
+    assert!(table.contains("Sent:") && table.contains("Heard:"), "{table}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Abort (Stop, then Listen with answering on) mid-link: the transmitter
 /// goes quiet at once and stays quiet, no CW ID.
 #[test]

@@ -5,6 +5,8 @@
 //! [--setup] [--log] [--net PAGE] [--shots DIR] [--quit S] [--loop-snr DB]
 //! [--gear goodput|ladder] [--stream on|off] [--size WxH] [--shot-set NAME --shot-at S]
 //! ionhf --sim ...: headless stations on a simulated band (see `sim`)
+//! ionhf --report FILE [FILE]: a link's record summed up, or two stations'
+//! records of one link against each other (see `session`)
 
 // Release builds are GUI-subsystem exes: no console window on launch.
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
@@ -27,6 +29,7 @@ mod plot;
 mod radio;
 mod resample;
 mod rig;
+mod session;
 mod sim;
 mod soundcard;
 mod theme;
@@ -183,6 +186,14 @@ fn main() -> eframe::Result {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.iter().any(|a| a == "--sim") {
         sim::run(&argv);
+        return Ok(());
+    }
+    if let Some(at) = argv.iter().position(|a| a == "--report") {
+        let paths: Vec<std::path::PathBuf> = argv[at + 1..].iter().take(2).map(Into::into).collect();
+        match session::report(&paths) {
+            Ok(text) => print!("{text}"),
+            Err(e) => eprintln!("--report: {e}"),
+        }
         return Ok(());
     }
     let args = parse_args();

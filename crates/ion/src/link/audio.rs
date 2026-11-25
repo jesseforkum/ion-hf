@@ -522,7 +522,11 @@ pub fn decode(b: &phy::RxBurst) -> Incoming {
         frames,
         soft,
         snr_db: b.snr_db,
-        chan: b.chan,
+        chan: crate::chan::ChannelMeas {
+            freq_hz: b.freq_offset_hz,
+            clock_ppm: b.clock_ppm,
+            ..b.chan
+        },
         slot: 0,
         thirds: [f32::NAN; 3],
         qrm_db: [f32::NAN; 3],

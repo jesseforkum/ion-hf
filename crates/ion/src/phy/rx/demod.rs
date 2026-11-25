@@ -134,6 +134,8 @@ impl PhyRx {
             delay_ms
         };
         ChannelMeas {
+            freq_hz: f32::NAN,
+            clock_ppm: f32::NAN,
             delay_ms,
             doppler_hz,
             eff_snr_db: eesm.eff_db(snr_db),

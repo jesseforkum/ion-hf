@@ -86,6 +86,9 @@ pub enum IonCmd {
     SetStream(bool),
     /// Whether a link narrows itself for QRM (`Config::auto_narrow`).
     SetAutoNarrow(bool),
+    /// Keep a record of every link in this folder (`crate::session`;
+    /// `None`: keep none).
+    Record(Option<std::path::PathBuf>),
     /// A Winlink host interface takes the link's received bytes and status
     /// (`None`: it has gone).
     AttachHost(Option<Sender<crate::host::HostIn>>),
@@ -435,6 +438,7 @@ struct Worker {
     bw500: bool,
     /// The stream was on at the last look (for the log).
     streaming: bool,
+    recorder: Option<crate::session::Recorder>,
     /// Broadcast bursts sent since the last status, for the log.
     bcast_sent: Vec<ion::link::node::BurstNote>,
     /// The net, while one is up: it has the radio, and `node` is neither
@@ -493,6 +497,7 @@ impl Worker {
             slice_pick: None,
             narrow: false,
             auto_narrow: false,
+            recorder: None,
             bw500: false,
             streaming: false,
             bcast_sent: Vec::new(),
@@ -1062,6 +1067,7 @@ impl Worker {
                 self.auto_narrow = on;
                 self.refresh_idle();
             }
+            IonCmd::Record(dir) => self.recorder = dir.map(crate::session::Recorder::new),
             net => self.net_command(net),
         }
     }
@@ -1097,6 +1103,35 @@ impl Worker {
     }
 
     fn status(&mut self) -> IonStatus {
+        let s = self.status_now();
+        if let Some(mut r) = self.recorder.take() {
+            if let Some(name) = r.on_status(&self.call, &s, self.now(), || self.settings()) {
+                self.note(format!("Ion: session record {name}"));
+            }
+            self.recorder = Some(r);
+        }
+        s
+    }
+
+    /// The settings a link runs under, for its record.
+    fn settings(&self) -> std::collections::BTreeMap<String, String> {
+        let mut set: std::collections::BTreeMap<String, String> = [
+            ("gear", format!("{:?}", self.gear)),
+            ("stream", self.stream.to_string()),
+            ("ofdm_db", self.ofdm_db.to_string()),
+            ("bw500", self.bw500.to_string()),
+            ("auto_narrow", self.auto_narrow.to_string()),
+            ("narrow", self.narrow.to_string()),
+            ("slice", format!("{:?}", self.slice_pick)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        set.extend(std::env::vars().filter(|(k, _)| k.starts_with("ION_")));
+        set
+    }
+
+    fn status_now(&mut self) -> IonStatus {
         let mut bursts = self.node.take_journal();
         bursts.append(&mut self.bcast_sent);
         if let Some(n) = self.net.as_mut() {
@@ -1308,6 +1343,9 @@ impl Worker {
                     secs: audio.len() as f64 / SAMPLE_RATE as f64,
                     calls: None,
                     reported_db: None,
+                    at: now,
+                    frames: b.frames.len() as u32,
+                    heard: None,
                 });
                 key(&self.engine, self.tx_db, audio);
             }

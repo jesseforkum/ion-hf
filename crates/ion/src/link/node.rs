@@ -2,13 +2,16 @@
 //! streaming receiver and the codecs. The host feeds it received 48 kHz
 //! audio and plays the bursts it hands out.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::audio::{self, PhyAir, Receivers, RxPlot};
 use super::frame::{AckInfo, Frame, Kind, Life, Tiny};
+use super::harq::Soft;
 use super::report::ChanClass;
-use super::station::{Air, CONTROL, Config, Incoming, State, Station, TINY, user_hi, user_session};
+use super::station::{Air, CONTROL, Config, Incoming, State, Station, TINY, frame_bits, user_hi, user_session};
 use super::stream::{self, Ctl, STREAM, TONES};
+use crate::chan::ChannelMeas;
 use crate::level::{LADDER, Wave};
 
 /// One burst sent or heard, for the operator's log.
@@ -29,6 +32,74 @@ pub struct BurstNote {
     pub calls: Option<(String, String)>,
     /// An ACK: the SNR it reports (how its sender hears the other side).
     pub reported_db: Option<f32>,
+    /// When it was noted, on the clock of [`Node::poll`] and
+    /// [`Node::push_audio`]: sent, as it was keyed; heard, once decoded
+    /// (NaN: a net's burst, not timed).
+    pub at: f64,
+    /// Its codewords (none in a tiny burst).
+    pub frames: u32,
+    pub heard: Option<HeardNote>,
+}
+
+/// What the receiver measured of a burst heard.
+#[derive(Clone, Copy, Debug)]
+pub struct HeardNote {
+    /// Seconds on the air, from its level and codewords.
+    pub secs: f64,
+    pub chan: ChannelMeas,
+    /// The audio it came in: peak and RMS over about its length, and the
+    /// RMS of the 0.3 s before it (NaN: not that much kept). Full scale
+    /// is 1; the burst's decode trails its end, so the spans are a few
+    /// tenths of a second late.
+    pub audio: [f32; 3],
+}
+
+/// The level of the audio heard, in blocks of 0.1 s.
+#[derive(Default)]
+struct Meter {
+    blocks: VecDeque<(f32, f32)>,
+    peak: f32,
+    sum: f32,
+    n: usize,
+}
+
+impl Meter {
+    const BLOCK: usize = 4_800;
+    const KEEP: usize = 300;
+
+    fn push(&mut self, samples: &[f32]) {
+        for &v in samples {
+            self.peak = self.peak.max(v.abs());
+            self.sum += v * v;
+            self.n += 1;
+            if self.n == Self::BLOCK {
+                if self.blocks.len() == Self::KEEP {
+                    self.blocks.pop_front();
+                }
+                self.blocks.push_back((self.peak, self.sum / Self::BLOCK as f32));
+                (self.peak, self.sum, self.n) = (0.0, 0.0, 0);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn read(&self, secs: f64) -> [f32; 3] {
+        let k = ((secs * 10.0).ceil() as usize).clamp(1, self.blocks.len().max(1));
+        let from = self.blocks.len().saturating_sub(k);
+        let rms = |b: &mut dyn Iterator<Item = &(f32, f32)>| {
+            let (s, n) = b.fold((0f32, 0usize), |a, x| (a.0 + x.1, a.1 + 1));
+            if n == 0 { f32::NAN } else { (s / n as f32).sqrt() }
+        };
+        let peak = self.blocks.iter().skip(from).fold(f32::NAN, |m, x| m.max(x.0));
+        [
+            peak,
+            rms(&mut self.blocks.iter().skip(from)),
+            rms(&mut self.blocks.iter().skip(from.saturating_sub(3)).take(from.min(3))),
+        ]
+    }
 }
 
 /// A data burst heard, as its receiver saw it ([`Node::set_plot`]).
@@ -207,6 +278,7 @@ pub struct Node {
     pub bursts_heard: u32,
     pub codewords_failed: u32,
     journal: Vec<BurstNote>,
+    meter: Meter,
     /// Mid-link CW ID this often (None: never, as in simulation).
     id_every_s: Option<f64>,
     /// We key ours (the waits for the peer's stay either way).
@@ -237,6 +309,7 @@ impl Node {
             bursts_heard: 0,
             codewords_failed: 0,
             journal: Vec::new(),
+            meter: Meter::default(),
             groups: Vec::new(),
             group_in: Vec::new(),
             plots: Vec::new(),
@@ -328,8 +401,10 @@ impl Node {
     pub fn push_audio(&mut self, samples: &[f32], now: f64) {
         if self.on_air {
             self.rx.skip(samples.len());
+            self.meter.clear();
             return;
         }
+        self.meter.push(samples);
         self.bursts.clear();
         self.rx.expect(&self.station.expected());
         self.rx.stream_listen(self.station.stream_listen());
@@ -368,6 +443,15 @@ impl Node {
                     lost,
                 });
             }
+            let frames = match &inc.soft {
+                Some(Soft::Llrs(l)) if inc.code < LADDER.len() => l.len() / LADDER[inc.code].coded_bits(),
+                _ => inc.frames.len(),
+            };
+            let secs = if inc.code < LADDER.len() || inc.code == CONTROL || inc.code == TINY {
+                PhyAir.duration(inc.wave, inc.code, frame_bits(inc.code, frames))
+            } else {
+                0.0
+            };
             self.note(BurstNote {
                 tx: false,
                 level: (inc.code < LADDER.len()).then_some(inc.code),
@@ -377,6 +461,13 @@ impl Node {
                 secs: 0.0,
                 calls,
                 reported_db,
+                at: now,
+                frames: frames as u32,
+                heard: Some(HeardNote {
+                    secs,
+                    chan: inc.chan,
+                    audio: self.meter.read(secs),
+                }),
             });
         }
     }
@@ -438,6 +529,9 @@ impl Node {
                 secs: 0.0,
                 calls: None,
                 reported_db: None,
+                at: now,
+                frames: 0,
+                heard: None,
             });
         }
     }
@@ -513,6 +607,9 @@ impl Node {
                     secs: out.len() as f64 / 48_000.0,
                     calls: None,
                     reported_db: None,
+                    at: now,
+                    frames: 0,
+                    heard: None,
                 });
             }
         }
@@ -537,6 +634,9 @@ impl Node {
             secs: out.len() as f64 / 48_000.0,
             calls,
             reported_db,
+            at: now,
+            frames: b.frames.len() as u32,
+            heard: None,
         });
         Some(out)
     }
