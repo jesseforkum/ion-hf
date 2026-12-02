@@ -102,6 +102,41 @@ pub struct App {
     pub shot_every: f64,
 }
 
+/// What a modem is told at start, with a window or without one.
+pub fn start_modem(cfg: &Config, loopback: bool, engine: &Sender<Msg>, threads: &Threads, spectrum: bool) {
+    let _ = engine.send(Msg::Ion(Some(threads.ion.audio.clone())));
+    let _ = engine.send(Msg::Spectrum(spectrum));
+    let cmds = &threads.ion.cmds;
+    let _ = cmds.send(IonCmd::SetCall(cfg.call.clone()));
+    let _ = cmds.send(IonCmd::SetOfdmDb(cfg.ofdm_db));
+    let _ = cmds.send(IonCmd::SetGear(cfg.gear.link()));
+    let _ = cmds.send(IonCmd::SetBurstClip(cfg.clipper == Clipper::Burst));
+    let _ = cmds.send(IonCmd::SetStream(cfg.stream));
+    let _ = cmds.send(IonCmd::SetCwId(cfg.cw_id));
+    let _ = cmds.send(IonCmd::NetStore(Some(Config::dir().join("nets").join("objects"))));
+    if loopback && let Some(lb) = threads.radio.ctl.loopback() {
+        // The simulated station "LOOP" answers calls and echoes text.
+        let _ = lb.send(LoopCmd::IonPeer(true));
+    }
+}
+
+/// A burst as the log words it.
+pub fn burst_line(r: &crate::history::Row) -> (Kind, String) {
+    let snr = r.snr.map_or(String::new(), |v| format!(" {v:+.0} dB"));
+    let lost = if r.lost > 0 {
+        format!(" lost {}", r.lost)
+    } else {
+        String::new()
+    };
+    let secs = if r.tx {
+        format!(" {:.1} s", r.secs)
+    } else {
+        String::new()
+    };
+    let kind = if r.tx { Kind::Tx } else { Kind::Rx };
+    (kind, format!("{}{snr}{lost}{secs}", r.what))
+}
+
 /// Lines the Net keeps.
 const NET_LOG_MAX: usize = 2000;
 
@@ -144,20 +179,7 @@ impl App {
         spectrum_return: Sender<Vec<f32>>,
         threads: Threads,
     ) -> Self {
-        let _ = engine.send(Msg::Ion(Some(threads.ion.audio.clone())));
-        let _ = engine.send(Msg::Spectrum(cfg.waterfall));
-        let cmds = &threads.ion.cmds;
-        let _ = cmds.send(IonCmd::SetCall(cfg.call.clone()));
-        let _ = cmds.send(IonCmd::SetOfdmDb(cfg.ofdm_db));
-        let _ = cmds.send(IonCmd::SetGear(cfg.gear.link()));
-        let _ = cmds.send(IonCmd::SetBurstClip(cfg.clipper == Clipper::Burst));
-        let _ = cmds.send(IonCmd::SetStream(cfg.stream));
-        let _ = cmds.send(IonCmd::SetCwId(cfg.cw_id));
-        let _ = cmds.send(IonCmd::NetStore(Some(Config::dir().join("nets").join("objects"))));
-        if loopback && let Some(lb) = threads.radio.ctl.loopback() {
-            // The simulated station "LOOP" answers calls and echoes text.
-            let _ = lb.send(LoopCmd::IonPeer(true));
-        }
+        start_modem(&cfg, loopback, &engine, &threads, cfg.waterfall);
         let mut app = Self {
             loopback,
             engine,
@@ -584,19 +606,8 @@ impl App {
                 // The bursts, as History keeps them, into the log.
                 let rows = self.hist.rows.len().min(s.bursts.len());
                 for r in self.hist.rows.iter().skip(self.hist.rows.len() - rows) {
-                    let snr = r.snr.map_or(String::new(), |v| format!(" {v:+.0} dB"));
-                    let lost = if r.lost > 0 {
-                        format!(" lost {}", r.lost)
-                    } else {
-                        String::new()
-                    };
-                    let secs = if r.tx {
-                        format!(" {:.1} s", r.secs)
-                    } else {
-                        String::new()
-                    };
-                    let kind = if r.tx { Kind::Tx } else { Kind::Rx };
-                    self.logbook.push(kind, format!("{}{snr}{lost}{secs}", r.what));
+                    let (kind, line) = burst_line(r);
+                    self.logbook.push(kind, line);
                 }
                 if s.state == State::Connected {
                     self.hist.heard_peer(&s.peer.clone(), self.hist.last_here);

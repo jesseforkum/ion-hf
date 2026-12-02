@@ -1909,6 +1909,7 @@ dependencies = [
  "image",
  "ion",
  "ion-dsp",
+ "libc",
  "log",
  "pulldown-cmark",
  "rtrb",
@@ -1917,6 +1918,7 @@ dependencies = [
  "serialport",
  "tci",
  "toml",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

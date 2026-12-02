@@ -486,6 +486,37 @@ repeats), against a sine at full transmit level in 3 kHz, as in the IONOS
 charts; `--snr 15,0` makes a lopsided link. The log goes where Ion's log
 goes, so run it from a folder with its own `ionhf.toml` (portable).
 
+## Without a window
+
+`ionhf --headless` runs the modem with no window, for a gateway or BBS
+machine: the radio, the call and the host port come from `ionhf.toml`,
+and a host program (BPQ, Pat, RMS Trimode, Ragtime) does the rest on the
+host interface, which is on even if `host_enabled` is not. Set the
+machine up once with the window, or write the file by hand.
+
+```
+ionhf --headless [--tci ws://127.0.0.1:50001] [TCPIP 127.0.0.1 8300]
+```
+
+- The log goes to `logs/ionhf.log` as with the window, and to stderr
+  (on Windows, a release build writes `ion.log` in the settings folder
+  instead).
+- No spectrum is computed, and the settings file is never written.
+- With no call in the settings it says why and exits with status 2. A
+  host port held by another program is waited for, with a warning in
+  the log.
+- Ctrl-C, SIGTERM (`systemctl stop`) or closing its console unkeys the
+  radio, closes the ports and exits with 0. Killing the process outright
+  (`kill -9`, `taskkill /F`) gives it no chance to unkey.
+- It is one process, not a service of its own: under systemd a plain
+  `ExecStart=/usr/bin/ionhf --headless` unit does; on Windows it needs a
+  service wrapper.
+- The Net (check-ins, traffic) needs the window.
+
+Tried with `--loopback` only, on Windows and on Debian 12 with no
+display (two calls in a row from a host client, data both ways, a
+console break or SIGTERM). Not yet run with a radio or under systemd.
+
 ## Not in this version
 
 - Calling CQ or beaconing.

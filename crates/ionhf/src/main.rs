@@ -4,6 +4,7 @@
 //! Usage: ionhf [--loopback] [--tci ws://host:port] [--connect CALL]
 //! [--setup] [--log] [--net PAGE] [--shots DIR] [--quit S] [--loop-snr DB]
 //! [--gear goodput|ladder] [--stream on|off] [--size WxH] [--shot-set NAME --shot-at S]
+//! ionhf --headless ...: the modem with no window, for gateways (see `headless`)
 //! ionhf --sim ...: headless stations on a simulated band (see `sim`)
 
 // Release builds are GUI-subsystem exes: no console window on launch.
@@ -12,6 +13,7 @@
 mod app;
 mod config;
 mod engine;
+mod headless;
 mod history;
 mod host;
 mod ion_engine;
@@ -42,6 +44,8 @@ use crate::engine::{Engine, SAMPLE_RATE, Shared};
 
 struct Args {
     loopback: bool,
+    /// No window: the host interface is how the modem is used.
+    headless: bool,
     tci: Option<String>,
     /// Call this station at start (a test: host programs do this).
     connect: Option<String>,
@@ -95,6 +99,7 @@ fn tcpip(host: Option<&str>, port: Option<&str>) -> Option<u16> {
 fn parse_args() -> Args {
     let mut args = Args {
         loopback: false,
+        headless: false,
         tci: None,
         connect: None,
         setup: false,
@@ -115,6 +120,7 @@ fn parse_args() -> Args {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--loopback" => args.loopback = true,
+            "--headless" => args.headless = true,
             "--tci" => args.tci = it.next(),
             "--connect" => args.connect = it.next(),
             "--setup" => args.setup = true,
@@ -146,6 +152,7 @@ fn parse_args() -> Args {
             }
             "-h" | "--help" => {
                 println!("ionhf [--loopback] [--tci ws://127.0.0.1:50001] [--connect CALL] [--setup]");
+                println!("ionhf --headless [--tci URL] [TCPIP 127.0.0.1 PORT]: no window, for gateways");
                 std::process::exit(0);
             }
             other => eprintln!("ignoring unknown argument {other}"),
@@ -156,12 +163,14 @@ fn parse_args() -> Args {
 
 /// To stderr, or to `ion.log` in [`Config::dir`] for a release build
 /// started without a terminal (from Explorer, Finder or a desktop menu).
-fn init_logging() {
+#[cfg_attr(debug_assertions, allow(unused_variables))]
+fn init_logging(headless: bool) {
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     #[cfg(not(debug_assertions))]
     {
         use std::io::IsTerminal;
-        if !std::io::stderr().is_terminal() {
+        // Headless under a service manager: stderr is its journal.
+        if !std::io::stderr().is_terminal() && (cfg!(windows) || !headless) {
             let dir = Config::dir();
             let file = std::fs::create_dir_all(&dir).and_then(|()| std::fs::File::create(dir.join("ion.log")));
             if let Ok(file) = file {
@@ -177,8 +186,110 @@ fn init_logging() {
     builder.init();
 }
 
+/// The modem's threads and the channels to them.
+pub struct Modem {
+    pub threads: app::Threads,
+    pub msgs: crossbeam_channel::Sender<engine::Msg>,
+    pub events: crossbeam_channel::Receiver<engine::UiEvent>,
+    pub spectrum_return: crossbeam_channel::Sender<Vec<f32>>,
+}
+
+/// Opens the radio and starts the DSP and Ion threads; `repaint` is
+/// called when there is something new to show.
+fn start(s: &Config, args: &Args, repaint: impl Fn() + Clone + Send + 'static) -> Modem {
+    let (rx_prod, rx_cons) = rtrb::RingBuffer::<f32>::new(2 * SAMPLE_RATE);
+    let (tx_prod, tx_cons) = rtrb::RingBuffer::<f32>::new(SAMPLE_RATE);
+    let shared = Arc::new(Shared::default());
+    let (ui_tx, ui_rx) = crossbeam_channel::bounded(16_384);
+    let (msg_tx, msg_rx) = crossbeam_channel::unbounded();
+    let (spec_tx, spec_rx) = crossbeam_channel::bounded(32);
+
+    let radio = if args.loopback {
+        radio::spawn_loopback(
+            s.loopback_snr_db,
+            rx_prod,
+            tx_cons,
+            shared.clone(),
+            ui_tx.clone(),
+            Box::new(repaint.clone()),
+        )
+    } else if s.radio.backend == Backend::Tci {
+        radio::spawn_tci(
+            s.tci_url.clone(),
+            s.tci_rate(),
+            rx_prod,
+            tx_cons,
+            shared.clone(),
+            ui_tx.clone(),
+            Box::new(repaint.clone()),
+        )
+    } else {
+        rig::thread::spawn(
+            s.radio.clone(),
+            rx_prod,
+            tx_cons,
+            shared.clone(),
+            ui_tx.clone(),
+            Box::new(repaint.clone()),
+        )
+    };
+
+    let ion = ion_engine::spawn(
+        s.call.to_ascii_uppercase(),
+        msg_tx.clone(),
+        ui_tx.clone(),
+        Box::new(repaint.clone()),
+    );
+
+    let engine = Engine::new(
+        rx_cons,
+        tx_prod,
+        shared,
+        radio.ctl.clone(),
+        ui_tx.clone(),
+        msg_rx,
+        spec_rx,
+        Box::new(repaint),
+    );
+    let engine = std::thread::Builder::new()
+        .name("dsp".into())
+        .spawn(move || engine.run())
+        .expect("spawn dsp thread");
+
+    Modem {
+        threads: app::Threads {
+            engine: Some(engine),
+            radio,
+            ion,
+            ui_tx,
+        },
+        msgs: msg_tx,
+        events: ui_rx,
+        spectrum_return: spec_tx,
+    }
+}
+
+/// What the command line sets over the settings, for this run.
+fn overrides(args: &Args, threads: &app::Threads) {
+    if let Some(db) = args.loop_snr
+        && let Some(lb) = threads.radio.ctl.loopback()
+    {
+        let _ = lb.send(crate::radio::LoopCmd::SnrDb(db));
+    }
+    if let Some(g) = args.gear {
+        let _ = threads.ion.cmds.send(ion_engine::IonCmd::SetGear(g.link()));
+    }
+    if let Some(on) = args.stream {
+        let _ = threads.ion.cmds.send(ion_engine::IonCmd::SetStream(on));
+    }
+}
+
 fn main() -> eframe::Result {
-    init_logging();
+    let headless = std::env::args().any(|a| a == "--headless");
+    if headless {
+        headless::attach_console();
+    }
+    init_logging(headless);
     log::info!("ion {} starting", env!("CARGO_PKG_VERSION"));
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.iter().any(|a| a == "--sim") {
@@ -188,13 +299,23 @@ fn main() -> eframe::Result {
     let args = parse_args();
     let mut cfg = Config::load();
     let _ = std::fs::create_dir_all(Config::dir());
-    if let Some(url) = args.tci {
-        cfg.tci_url = url;
+    if let Some(url) = &args.tci {
+        cfg.tci_url = url.clone();
         cfg.radio.backend = Backend::Tci;
     }
     if let Some(port) = args.host_port {
         cfg.host_enabled = true;
         cfg.host_port = port;
+    }
+    if args.headless {
+        if cfg.call.trim().is_empty() {
+            log::error!("headless: no call in {}", Config::path().display());
+            std::process::exit(2);
+        }
+        let modem = start(&cfg, &args, || {});
+        overrides(&args, &modem.threads);
+        let ok = headless::run(&cfg, args.loopback, modem, args.connect.as_deref(), args.quit);
+        std::process::exit(if ok { 0 } else { 1 });
     }
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -219,92 +340,16 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
-            let repaint = move || ctx.request_repaint();
-            let s = &cfg;
-
-            let (rx_prod, rx_cons) = rtrb::RingBuffer::<f32>::new(2 * SAMPLE_RATE);
-            let (tx_prod, tx_cons) = rtrb::RingBuffer::<f32>::new(SAMPLE_RATE);
-            let shared = Arc::new(Shared::default());
-            let (ui_tx, ui_rx) = crossbeam_channel::bounded(16_384);
-            let (msg_tx, msg_rx) = crossbeam_channel::unbounded();
-            let (spec_tx, spec_rx) = crossbeam_channel::bounded(32);
-
-            let radio = if args.loopback {
-                radio::spawn_loopback(
-                    s.loopback_snr_db,
-                    rx_prod,
-                    tx_cons,
-                    shared.clone(),
-                    ui_tx.clone(),
-                    Box::new(repaint.clone()),
-                )
-            } else if s.radio.backend == Backend::Tci {
-                radio::spawn_tci(
-                    s.tci_url.clone(),
-                    s.tci_rate(),
-                    rx_prod,
-                    tx_cons,
-                    shared.clone(),
-                    ui_tx.clone(),
-                    Box::new(repaint.clone()),
-                )
-            } else {
-                rig::thread::spawn(
-                    s.radio.clone(),
-                    rx_prod,
-                    tx_cons,
-                    shared.clone(),
-                    ui_tx.clone(),
-                    Box::new(repaint.clone()),
-                )
-            };
-
-            let ion = ion_engine::spawn(
-                s.call.to_ascii_uppercase(),
-                msg_tx.clone(),
-                ui_tx.clone(),
-                Box::new(repaint.clone()),
-            );
-
-            let engine = Engine::new(
-                rx_cons,
-                tx_prod,
-                shared,
-                radio.ctl.clone(),
-                ui_tx.clone(),
-                msg_rx,
-                spec_rx,
-                Box::new(repaint),
-            );
-            let engine = std::thread::Builder::new()
-                .name("dsp".into())
-                .spawn(move || engine.run())
-                .expect("spawn dsp thread");
-
+            let modem = start(&cfg, &args, move || ctx.request_repaint());
             let mut app = app::App::new(
                 cfg,
                 args.loopback,
-                msg_tx,
-                ui_rx,
-                spec_tx,
-                app::Threads {
-                    engine: Some(engine),
-                    radio,
-                    ion,
-                    ui_tx,
-                },
+                modem.msgs,
+                modem.events,
+                modem.spectrum_return,
+                modem.threads,
             );
-            if let Some(db) = args.loop_snr
-                && let Some(lb) = app.threads.radio.ctl.loopback()
-            {
-                let _ = lb.send(crate::radio::LoopCmd::SnrDb(db));
-            }
-            if let Some(g) = args.gear {
-                let _ = app.threads.ion.cmds.send(ion_engine::IonCmd::SetGear(g.link()));
-            }
-            if let Some(on) = args.stream {
-                let _ = app.threads.ion.cmds.send(ion_engine::IonCmd::SetStream(on));
-            }
+            overrides(&args, &app.threads);
             if let Some(call) = &args.connect {
                 app.connect(call);
             }
