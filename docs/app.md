@@ -6,7 +6,8 @@ Express) for links, and group chat such as Ragtime's for broadcast groups.
 Its window shows the modem; chat, files and nets belong to the programs on
 top. It drives the radio over TCI
 (ExpertSDR / SunSDR), Icom CI-V, Kenwood / Elecraft / Yaesu CAT or Hamlib
-`rigctld`, or uses a sound card alone with PTT by CAT, RTS, DTR or VOX.
+`rigctld`, or uses a sound card alone with PTT by CAT, RTS, DTR, VOX or the host
+program.
 
 ```text
 ionhf [--loopback] [--loop-snr DB] [--tci ws://host:port] [--connect CALL]
@@ -58,6 +59,11 @@ release build started without a terminal):
 
 **Portable:** with an `ionhf.toml` (even an empty one) next to the program,
 Ion keeps everything in that folder instead.
+
+`auto_narrow` (no screen of its own; `false` by default) lets a link
+narrow itself to a slice when part of the passband looks like QRM
+([link.md](link.md), Narrowing for QRM). Off for now: on real radios it
+narrowed clean links, whose slices then did worse than the full band.
 
 `gear` (no screen of its own) is how the sending side picks each data
 burst's level: `"goodput"` (the default) by expected throughput,
@@ -213,7 +219,8 @@ meter's pick), and `NARROW ON` keeps the link to the slice levels both
 ways (`NARROW OFF`: only when the QRM watch narrows it). The modem
 screen's band meter does the same: a click on a third pins it, a second
 click unpins it, and Narrow is the button beside it, lit whenever the
-link is narrowed, by either end.
+link is narrowed, by either end. **500 Hz** under it makes the station a
+500 Hz one, as the host's `BW500` does (below).
 
 `CLEANTXBUFFER` is VARA's: `CLEANTXBUFFER OK`, `CLEANTXBUFFER
 BUFFEREMPTY` with nothing unacknowledged, `CLEANTXBUFFER FAILED ` (with
@@ -273,7 +280,17 @@ station there sets how long it calls a station that scans several
 frequencies.
 
 `PTT ON` and `PTT OFF` cover everything Ion keys, the CW ID included
-(BPQ32 keys the radio by them when it does the port's PTT).
+(BPQ32 keys the radio by them when it does the port's PTT). With a sound
+card or CAT radio they go out as the radio is keyed, before the audio,
+and `PTT OFF` once the over has played out; over TCI they follow Ion's
+status, up to 0.25 s late.
+
+**PTT by the host.** Keying > PTT > Host leaves the keying to the
+program on the host port, as VARA does for a BPQ32 port with `PTT CAT`:
+Ion keys nothing itself and plays its audio at least 150 ms after
+`PTT ON` (`HOST_PTT_LEAD_MS`; a longer Lead counts), time for the host
+to send its CAT command. With no host program connected nothing keys the
+radio.
 
 `PENDING` goes out while Ion listens and a burst that may be a call is
 coming in: a control burst in the floor waveform with its header read,
@@ -285,6 +302,16 @@ scanning client stays on the frequency in between (BPQ32 holds its scan
 on `PENDING` and lets it go on `CANCELPENDING`). Other links' control
 bursts in that waveform raise it as well; noise does not
 (`no_call_shows_on_noise` in `crates/ion/tests/node.rs`).
+
+**Width.** `BW500` makes Ion a 500 Hz station until `BW2300` or
+`BW2750`, or until the client goes: its calls go out in the narrow OFDM
+wave, only such calls are answered, and every burst of the link is in
+that wave or the lifeline ([link.md](link.md), 500 Hz links). A link
+already up keeps its width. Broadcasts go on the 500 Hz ladder as well
+(from its first OFDM level until a station is heard), and only 500 Hz
+stations hear them. A net is 2.45 kHz wide, so `NET` is `WRONG`
+meanwhile, and `BW500` is `WRONG` while a net is up. Ragtime's **500 Hz**
+switch sends `BW500` and `BW2300`.
 
 Where Ion differs from Data2G, and why:
 
@@ -459,6 +486,22 @@ call.
   Yaesu wants 2 stop bits on its older menus.
 - The 0.2 s PTT-to-RF lead (`DEFAULT_LEAD_S`) has not been measured over
   TCI; sound-card radios set the lead under Keying.
+- RTS and DTR key the line on **PTT port**, or on the CAT port when that
+  is empty. Both port boxes list the serial ports found (on Linux USB
+  serial and ACM devices, and the stable names under `/dev/serial/by-id`,
+  which tell two radios with the same USB chip apart); Rescan reads them
+  again.
+- Linux with PipeWire: PipeWire holds the sound cards, so ALSA alone
+  offers only `pipewire` and `default` (its default device). Ion lists
+  each PipeWire sink and source under In and Out by its description: at
+  start it writes an ALSA device for each (`alsa-pipewire.conf` in the
+  settings folder, pipewire-alsa's `playback_node` / `capture_node`) and
+  adds that file to `ALSA_CONFIG_PATH`. Rescan reads PipeWire's devices
+  again. Needs `pw-dump` and pipewire-alsa; tried in WSL's Debian 12 with
+  PipeWire 0.3.65 and two virtual devices, not yet with USB radios.
+- BPQ's Hamlib emulator answers only frequency, mode, VFO, split and PTT.
+  Ion asks it for the power level once, takes no answer in 2 s as "not
+  supported" and carries on; Drive is then set on the radio.
 
 ## Loopback
 
@@ -485,6 +528,37 @@ ionhf --sim [--stations 2] [--ionos WGN|MPG|MPM|MPP|MPD] [--paths 2]
 repeats), against a sine at full transmit level in 3 kHz, as in the IONOS
 charts; `--snr 15,0` makes a lopsided link. The log goes where Ion's log
 goes, so run it from a folder with its own `ionhf.toml` (portable).
+
+## Without a window
+
+`ionhf --headless` runs the modem with no window, for a gateway or BBS
+machine: the radio, the call and the host port come from `ionhf.toml`,
+and a host program (BPQ, Pat, RMS Trimode, Ragtime) does the rest on the
+host interface, which is on even if `host_enabled` is not. Set the
+machine up once with the window, or write the file by hand.
+
+```
+ionhf --headless [--tci ws://127.0.0.1:50001] [TCPIP 127.0.0.1 8300]
+```
+
+- The log goes to `logs/ionhf.log` as with the window, and to stderr
+  (on Windows, a release build writes `ion.log` in the settings folder
+  instead).
+- No spectrum is computed, and the settings file is never written.
+- With no call in the settings it says why and exits with status 2. A
+  host port held by another program is waited for, with a warning in
+  the log.
+- Ctrl-C, SIGTERM (`systemctl stop`) or closing its console unkeys the
+  radio, closes the ports and exits with 0. Killing the process outright
+  (`kill -9`, `taskkill /F`) gives it no chance to unkey.
+- It is one process, not a service of its own: under systemd a plain
+  `ExecStart=/usr/bin/ionhf --headless` unit does; on Windows it needs a
+  service wrapper.
+- The Net (check-ins, traffic) needs the window.
+
+Tried with `--loopback` only, on Windows and on Debian 12 with no
+display (two calls in a row from a host client, data both ways, a
+console break or SIGTERM). Not yet run with a radio or under systemd.
 
 ## Not in this version
 

@@ -52,6 +52,13 @@
 //! for us, else `CANCELPENDING`: a scanning client stays on the frequency
 //! in between.
 //!
+//! `BW500` makes Ion a 500 Hz station until `BW2300` or `BW2750`, or
+//! until the client goes: calls go out and are answered in the narrow
+//! OFDM wave only, and every link is a 500 Hz one (`docs/link.md`, 500 Hz
+//! links). A link already up keeps its width. Broadcasts go on the
+//! 500 Hz ladder too, to 500 Hz stations; a net is 2.45 kHz wide, and
+//! `NET` is `WRONG` meanwhile.
+//!
 //! `CLEANTXBUFFER` drops what has never been on air, as VARA's; what is
 //! on air unacknowledged (the limbo) still goes, and a VARA client's
 //! `BUFFER` leaves it out ([`ion::link::Clean`]).
@@ -307,7 +314,14 @@ fn wait(stop: &AtomicBool, d: Duration) -> bool {
 /// Opens the two ports and serves one host at a time. Ports another
 /// program holds (an Ion still closing, say) are tried again until they
 /// are free or the handle is dropped.
-pub fn spawn(port: u16, ion: Sender<IonCmd>, ui: Sender<UiEvent>) -> std::io::Result<HostHandle> {
+/// `radio`: the rig thread's levels, whose PTT the host reports; without
+/// it (TCI, loopback) the host reports when Ion is on the air.
+pub fn spawn(
+    port: u16,
+    ion: Sender<IonCmd>,
+    ui: Sender<UiEvent>,
+    radio: Option<Arc<crate::soundcard::AudioLevels>>,
+) -> std::io::Result<HostHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let listening = Arc::new(AtomicBool::new(false));
     let (stop2, listening2) = (stop.clone(), listening.clone());
@@ -339,6 +353,7 @@ pub fn spawn(port: u16, ion: Sender<IonCmd>, ui: Sender<UiEvent>) -> std::io::Re
         listening2.store(true, Ordering::Relaxed);
         let _ = ui.try_send(UiEvent::Host(format!("Host 127.0.0.1:{port} / {}", port + 1)));
         let mut h = Host::new(ion.clone(), ui);
+        h.radio = radio;
         let mut kiss_tried = Instant::now();
         while !stop2.load(Ordering::Relaxed) {
             if kiss.is_none() && kiss_port.is_some() && kiss_tried.elapsed() >= BIND_RETRY_MAX {
@@ -372,6 +387,7 @@ struct Host {
     connected: Option<(String, String)>,
     last_buffer: Option<usize>,
     last_ptt: bool,
+    radio: Option<Arc<crate::soundcard::AudioLevels>>,
     last_busy: bool,
     last_state: Option<State>,
     last_snr: Option<f32>,
@@ -392,6 +408,9 @@ struct Host {
     retries: Option<u32>,
     /// `PENDING` said, and neither `CONNECTED` nor `CANCELPENDING` since.
     pending: bool,
+    /// The client's `BW500`: a 500 Hz station (FCC §97.221(c) holds an
+    /// automatic station outside its sub-bands to 500 Hz).
+    narrow_only: bool,
     /// The command client's net: its KISS port, and whether we run it.
     net_port: Option<u8>,
     net_ncs: bool,
@@ -432,6 +451,7 @@ impl Host {
             connected: None,
             last_buffer: None,
             last_ptt: false,
+            radio: None,
             last_busy: false,
             last_state: None,
             last_snr: None,
@@ -443,6 +463,7 @@ impl Host {
             bcast_client: false,
             data2g: false,
             retries: None,
+            narrow_only: false,
             pending: false,
             net_port: None,
             net_ncs: false,
@@ -518,6 +539,9 @@ impl Host {
         self.note("Host disconnected".into());
         self.bcast_client = false;
         self.data2g = false;
+        if std::mem::take(&mut self.narrow_only) {
+            let _ = self.ion.send(IonCmd::SetBw500(false));
+        }
         self.forget_net();
         self.line.clear();
         self.waiting = None;
@@ -611,6 +635,15 @@ impl Host {
         if self.waiting.is_some_and(|t| t.elapsed() >= CLEAN_WAIT) {
             self.waiting = None;
             self.say("CLEANTXBUFFER FAILED ");
+        }
+        // The rig thread's keying, at once: a host that keys the radio
+        // (BPQ's PTT CAT) has the lead before the audio to do it in.
+        if let Some(r) = &self.radio {
+            let on = r.keyed.load(Ordering::Acquire);
+            if on != self.last_ptt {
+                self.last_ptt = on;
+                self.say(if on { "PTT ON" } else { "PTT OFF" });
+            }
         }
         self.commands();
         let mut kiss_gone = false;
@@ -743,7 +776,7 @@ impl Host {
             ["LISTEN", "ON"] => {
                 self.listen = true;
                 if self.connected.is_none() && self.calling.is_none() {
-                    let _ = self.ion.send(IonCmd::Listen);
+                    self.relisten();
                 }
                 self.say("OK");
             }
@@ -850,6 +883,7 @@ impl Host {
                 None => self.say("WRONG"),
             },
             ["VERSION"] => self.say(&format!("VERSION IonHF {}", env!("CARGO_PKG_VERSION"))),
+            ["NET", ..] if self.narrow_only => self.say("WRONG"),
             ["BCAST", "OPEN", rest @ ..] => {
                 self.bcast_client = true;
                 let name: Vec<&str> = rest.iter().take_while(|w| **w != "FROM").copied().collect();
@@ -907,6 +941,15 @@ impl Host {
                 Some(c) => self.net_command(c),
                 None => self.say("WRONG"),
             },
+            ["BW500"] if self.net_up || self.net_port.is_some() => self.say("WRONG"),
+            [w @ ("BW500" | "BW2300" | "BW2750")] => {
+                let narrow = *w == "BW500";
+                if narrow != self.narrow_only {
+                    self.narrow_only = narrow;
+                    let _ = self.ion.send(IonCmd::SetBw500(narrow));
+                }
+                self.say("OK");
+            }
             [w, ..]
                 if w.starts_with("BW")
                     || matches!(
@@ -1125,7 +1168,8 @@ impl Host {
                         Some(dst) => (self.mycall.clone(), dst),
                         None => (s.peer.clone(), self.mycall.clone()),
                     };
-                    self.say(&format!("CONNECTED {} {} 2300", pair.0, pair.1));
+                    let width = if s.link500 { 500 } else { 2300 };
+                    self.say(&format!("CONNECTED {} {} {width}", pair.0, pair.1));
                     self.note(format!("Host: connected {} to {}", pair.0, pair.1));
                     self.connected = Some(pair);
                     self.last_buffer = None;
@@ -1166,7 +1210,7 @@ impl Host {
             self.last_buffer = Some(buffer);
             self.say(&format!("BUFFER {buffer}"));
         }
-        if s.on_air != self.last_ptt {
+        if self.radio.is_none() && s.on_air != self.last_ptt {
             self.last_ptt = s.on_air;
             self.say(if s.on_air { "PTT ON" } else { "PTT OFF" });
         }
@@ -1572,7 +1616,7 @@ mod tests {
             let blocker = TcpListener::bind(("127.0.0.1", held)).unwrap();
             let (ion, ion_rx) = crossbeam_channel::unbounded();
             let (ui, ui_rx) = crossbeam_channel::unbounded();
-            let host = spawn(port, ion, ui).unwrap();
+            let host = spawn(port, ion, ui, None).unwrap();
             std::thread::sleep(Duration::from_millis(800));
             assert!(!host.listening(), "listening beside port {held}'s holder");
             let other = if held == port { port + 1 } else { port };
@@ -1606,7 +1650,7 @@ mod tests {
         let _blocker = TcpListener::bind(("127.0.0.1", port)).unwrap();
         let (ion, _ion_rx) = crossbeam_channel::unbounded();
         let (ui, _ui_rx) = crossbeam_channel::unbounded();
-        let host = spawn(port, ion, ui).unwrap();
+        let host = spawn(port, ion, ui, None).unwrap();
         std::thread::sleep(Duration::from_millis(3_000));
         let t = Instant::now();
         drop(host);
@@ -1621,7 +1665,7 @@ mod tests {
         let port = free_port();
         let (ion, _ion_rx) = crossbeam_channel::unbounded();
         let (ui, ui_rx) = crossbeam_channel::unbounded();
-        let host = spawn(port, ion.clone(), ui.clone()).unwrap();
+        let host = spawn(port, ion.clone(), ui.clone(), None).unwrap();
         let end = Instant::now() + Duration::from_secs(5);
         while !host.listening() {
             assert!(Instant::now() < end);
@@ -1637,13 +1681,49 @@ mod tests {
             while matches!(s.read(&mut b), Ok(n) if n > 0) {}
         }
         drop((cmd, data));
-        let host = spawn(port, ion, ui).unwrap();
+        let host = spawn(port, ion, ui, None).unwrap();
         let end = Instant::now() + Duration::from_millis(500);
         while !host.listening() {
             assert!(Instant::now() < end, "port {port} not reopened");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!ui_rx.try_iter().any(|e| matches!(e, UiEvent::Warning(_))));
+    }
+
+    /// With a rig thread the host says PTT ON as the radio is keyed, not
+    /// at the next status, and PTT OFF once the over has played out.
+    #[test]
+    fn ptt_lines_follow_the_rig_thread_at_once() {
+        let port = free_port();
+        let (ion, _ion_rx) = crossbeam_channel::unbounded();
+        let (ui, _ui_rx) = crossbeam_channel::unbounded();
+        let levels = Arc::new(crate::soundcard::AudioLevels::new(1.0));
+        let host = spawn(port, ion, ui, Some(levels.clone())).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !host.listening() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut cmd = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        cmd.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut heard = String::new();
+        let mut wait_for = |want: &str| -> Duration {
+            let t = Instant::now();
+            let mut b = [0u8; 256];
+            while !heard.contains(want) {
+                assert!(t.elapsed() < Duration::from_secs(2), "no {want:?} in {heard:?}");
+                if let Ok(n) = cmd.read(&mut b) {
+                    heard.push_str(&String::from_utf8_lossy(&b[..n]));
+                }
+            }
+            t.elapsed()
+        };
+        levels.keyed.store(true, Ordering::Release);
+        let on = wait_for("PTT ON");
+        assert!(on < Duration::from_millis(120), "PTT ON after {on:?}");
+        levels.keyed.store(false, Ordering::Release);
+        wait_for("PTT OFF");
     }
 
     fn host() -> (Host, Receiver<IonCmd>) {
@@ -1702,6 +1782,8 @@ mod tests {
             holding: false,
             slice_pick: None,
             narrow_hand: false,
+            bw500: false,
+            link500: false,
             narrow: false,
             peer_narrow: false,
             end: None,
@@ -1749,6 +1831,36 @@ mod tests {
         h.client_gone();
         assert_eq!(sent_db(&rx), [-6.0, 0.0]);
         assert_eq!(lines(&mut h, &["DATA2G ON", "TXPOWER"]), ["OK", "TXPOWER 0.0"]);
+    }
+
+    /// BW500 makes Ion a 500 Hz station until a wide mode is asked for or
+    /// the client goes; nets are refused meanwhile.
+    #[test]
+    fn bw500_makes_a_500_hz_station() {
+        fn widths(rx: &Receiver<IonCmd>) -> Vec<bool> {
+            rx.try_iter()
+                .filter_map(|c| match c {
+                    IonCmd::SetBw500(on) => Some(on),
+                    _ => None,
+                })
+                .collect()
+        }
+        let (mut h, rx) = host();
+        assert_eq!(
+            lines(&mut h, &["MYCALL N0ABC", "BW2300", "BW500", "BW500", "LISTEN ON"]),
+            ["OK"; 5]
+        );
+        assert_eq!(widths(&rx), [true]);
+        assert_eq!(
+            lines(&mut h, &["NET OPEN TNARES", "CONNECT N0ABC LOOP"]),
+            ["WRONG", "OK"]
+        );
+        assert_eq!(lines(&mut h, &["ABORT", "BW2750", "BW500"]), ["OK"; 3]);
+        assert_eq!(widths(&rx), [false, true]);
+        h.client_gone();
+        assert_eq!(widths(&rx), [false]);
+        h.client_gone();
+        assert_eq!(widths(&rx), [false; 0]);
     }
 
     /// Data2G's RETRIES: the tries of a call after the first, 0 to 20, for

@@ -33,6 +33,12 @@ pub struct Config {
     pub clipper: Clipper,
     /// Offer the stream gear (`ion::link::frame::caps::STREAM`); off: plain ARQ.
     pub stream: bool,
+    /// Narrow the link to a slice by itself when part of the passband
+    /// looks like QRM (`ion::link::Config::qrm_narrow`). Off for now: on
+    /// real radios it has narrowed clean links (2026-11-21).
+    pub auto_narrow: bool,
+    /// Keep a record of every link in `logs/sessions` (`crate::session`).
+    pub record: bool,
     /// Key a CW ID at the end of every link and every 9.5 minutes of one.
     pub cw_id: bool,
     /// Draw the waterfall.
@@ -63,6 +69,8 @@ impl Default for Config {
             gear: Gear::Goodput,
             clipper: Clipper::Classic,
             stream: true,
+            auto_narrow: false,
+            record: true,
             cw_id: true,
             waterfall: true,
             host_enabled: false,
@@ -291,6 +299,9 @@ pub enum PttMethod {
     Rts,
     Dtr,
     Vox,
+    /// The program on the host port keys the radio on `PTT ON` (BPQ's
+    /// `PTT CAT`, as with VARA).
+    Host,
 }
 
 impl PttMethod {
@@ -300,6 +311,7 @@ impl PttMethod {
             PttMethod::Rts => "RTS",
             PttMethod::Dtr => "DTR",
             PttMethod::Vox => "VOX (none)",
+            PttMethod::Host => "Host",
         }
     }
 }

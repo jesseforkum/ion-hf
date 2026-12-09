@@ -352,6 +352,8 @@ fn measure(b: &Active, sym: usize, half: usize, fade: (f64, f64, f64)) -> Channe
         0.0
     };
     ChannelMeas {
+        freq_hz: f32::NAN,
+        clock_ppm: f32::NAN,
         delay_ms: if r0 { delay_ms.min(20.0) } else { f32::NAN },
         doppler_hz: if r0 { doppler_hz } else { f32::NAN },
         eff_snr_db: chan::nakagami_eff_db(b.snr_db, af, OFDM_CELL_SCALE),

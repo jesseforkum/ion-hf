@@ -119,7 +119,7 @@ impl Drop for Rig {
 fn host_on(rig: &Rig, h: &IonHandle) -> (crate::host::HostHandle, u16) {
     for _ in 0..10 {
         let port = crate::host::free_port();
-        let host = crate::host::spawn(port, h.cmds.clone(), rig.ui_tx.clone()).unwrap();
+        let host = crate::host::spawn(port, h.cmds.clone(), rig.ui_tx.clone(), None).unwrap();
         let end = Instant::now() + Duration::from_secs(2);
         while !host.listening() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
@@ -222,6 +222,62 @@ fn ion_connects_to_the_loop_station_and_chats() {
     h.cmds.send(IonCmd::Stop).unwrap();
     let ok = rig.run_until(Duration::from_secs(1), |r| !r.keyed);
     assert!(ok, "Stop did not unkey the CW ID");
+}
+
+/// A link leaves its record: the start, bursts both ways with the
+/// receiver's measurements, and the totals; `session::report` reads it.
+#[test]
+fn a_link_leaves_its_record() {
+    use crate::session::{self, Rec};
+    let dir = std::env::temp_dir().join(format!("ionhf-session-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut rig = Rig::new();
+    let h = rig.ion();
+    h.cmds.send(IonCmd::Record(Some(dir.clone()))).unwrap();
+    h.cmds.send(IonCmd::Connect("LOOP".into())).unwrap();
+    let text = b"the quick brown fox 0123456789
+"
+    .repeat(40);
+    h.cmds.send(IonCmd::Send(text.clone())).unwrap();
+    let ok = rig.run_until(Duration::from_secs(120), |r| r.ion_rx.len() >= text.len());
+    assert!(ok, "got {} bytes; notes {:?}", rig.ion_rx.len(), rig.ion_notes);
+    h.cmds.send(IonCmd::Disconnect).unwrap();
+    let ok = rig.run_until(Duration::from_secs(30), |r| {
+        r.ion_notes.iter().any(|n| n.contains("session record"))
+    });
+    assert!(ok, "no record; notes {:?}", rig.ion_notes);
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let recs = session::read(&files[0]).unwrap();
+    assert!(matches!(&recs[0], Rec::Start(s) if s.call == CALL && s.set.contains_key("gear")));
+    assert!(matches!(recs.last(), Some(Rec::End(e)) if e.bytes_acked >= text.len() as u64 && e.peer == "LOOP"));
+    let bursts: Vec<_> = recs
+        .iter()
+        .filter_map(|r| match r {
+            Rec::Burst(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        bursts.iter().any(|b| b.tx && b.what.starts_with("CONREQ")),
+        "the call is in it"
+    );
+    let sent = bursts
+        .iter()
+        .filter(|b| b.tx && b.level.is_some() && b.frames > 0)
+        .count();
+    assert!(sent > 0, "data bursts sent");
+    let heard: Vec<_> = bursts.iter().filter(|b| !b.tx && b.level.is_some()).collect();
+    assert!(!heard.is_empty(), "data bursts heard");
+    for b in &heard {
+        assert!(b.frames > 0 && b.secs > 0.0 && b.snr_db.is_some(), "{b:?}");
+        assert!(b.rms.is_some_and(|v| v > 0.0) && b.peak.is_some(), "{b:?}");
+    }
+    assert!(heard.iter().any(|b| b.freq_hz.is_some()), "an OFDM burst's offset");
+    let table = session::report(&files).unwrap();
+    println!("{table}");
+    assert!(table.contains("Sent:") && table.contains("Heard:"), "{table}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Abort (Stop, then Listen with answering on) mid-link: the transmitter
@@ -390,6 +446,46 @@ fn winlink_host_drives_a_ion_link() {
         "{:?}",
         c.said
     );
+}
+
+/// `BW500` from the host: the call, the link and its data all in the
+/// narrow wave, through the engine and its receivers; then `BW2300`, and
+/// the next link is a 2.45 kHz one again.
+#[test]
+fn bw500_host_gets_a_500_hz_link_and_a_wide_one_after() {
+    let mut rig = Rig::new();
+    let h = rig.ion();
+    let (_host, port) = host_on(&rig, &h);
+    let mut c = HostClient::connect(port);
+    for l in [&format!("MYCALL {CALL}"), "BW500", "LISTEN OFF"] {
+        c.send(l);
+    }
+    assert!(c.read_until(&mut rig, 5, |s| s.len() >= 3), "{:?}", c.said);
+    let up = |s: &[String]| s.last().is_some_and(|l| l.starts_with("CONNECTED"));
+    let down = |s: &[String]| last_is(s, "DISCONNECTED");
+    for (bw, width) in [("BW500", 500), ("BW2300", 2300), ("BW500", 500)] {
+        c.send(bw);
+        c.send(&format!("CONNECT {CALL} LOOP"));
+        assert!(c.read_until(&mut rig, 60, up), "{bw}: {:?}", c.said);
+        assert!(
+            c.said.contains(&format!("CONNECTED {CALL} LOOP {width}")),
+            "{bw}: {:?}",
+            c.said
+        );
+        let line = format!("hello in {width}\n");
+        c.data.write_all(line.as_bytes()).unwrap();
+        let want = format!("LOOP copies: {line}");
+        let got = c.data_until(&mut rig, 90, want.as_bytes());
+        assert!(
+            got.windows(want.len()).any(|x| x == want.as_bytes()),
+            "{bw}: data port got {:?}; said {:?}",
+            String::from_utf8_lossy(&got),
+            c.said
+        );
+        c.send("DISCONNECT");
+        assert!(c.read_until(&mut rig, 90, down), "{bw}: {:?}", c.said);
+        c.said.clear();
+    }
 }
 
 /// A client made for Data2G's host (Ragtime) comes up on Ion: it opens the

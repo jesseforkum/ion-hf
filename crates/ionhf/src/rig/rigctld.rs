@@ -27,6 +27,8 @@ pub struct Rigctld {
     /// A reply was cut short: the stream is out of step and must reconnect.
     broken: bool,
     tx_audio: TxAudio,
+    /// The power level went unanswered once: not asked again.
+    no_power: bool,
 }
 
 /// What to tell the user when the daemon is not there.
@@ -63,7 +65,31 @@ impl Rigctld {
             input,
             broken: false,
             tx_audio: TxAudio::Data,
+            no_power: false,
         })
+    }
+
+    /// A level command some stand-ins never answer (BPQ's Hamlib
+    /// emulator knows only f, m, t, v, s, F, M and T): no answer in time
+    /// is "unsupported", and the command is not sent again.
+    fn power_call(&mut self, cmd: &str) -> RigResult<Vec<String>> {
+        if self.no_power {
+            return Err(RigError::Unsupported);
+        }
+        if self.broken {
+            return Err(RigError::Link(format!("rigctld at {}: connection lost", self.addr)));
+        }
+        match self.exchange(cmd) {
+            Err(RigError::Timeout) => {
+                self.no_power = true;
+                Err(RigError::Unsupported)
+            }
+            Err(e @ (RigError::Link(_) | RigError::Protocol(_))) => {
+                self.broken = true;
+                Err(e)
+            }
+            r => r,
+        }
     }
 
     /// Sends `+cmd` and returns the value lines between the header and
@@ -156,7 +182,7 @@ impl Rig for Rigctld {
     }
 
     fn power(&mut self) -> RigResult<u32> {
-        let lines = self.call("l RFPOWER")?;
+        let lines = self.power_call("l RFPOWER")?;
         let v = Self::value(&lines, 0, "l RFPOWER")?;
         let f: f32 = v.parse().map_err(|_| RigError::Protocol(format!("RFPOWER {v:?}")))?;
         Ok((f.clamp(0.0, 1.0) * 100.0).round() as u32)
@@ -164,7 +190,7 @@ impl Rig for Rigctld {
 
     fn set_power(&mut self, pct: u32) -> RigResult<()> {
         let f = pct.min(100) as f32 / 100.0;
-        self.call(&format!("L RFPOWER {f:.2}")).map(drop)
+        self.power_call(&format!("L RFPOWER {f:.2}")).map(drop)
     }
 
     fn mode(&mut self) -> RigResult<ModeInfo> {
@@ -227,6 +253,21 @@ mod tests {
         // An out-of-range frequency is refused, and the link stays usable.
         assert!(matches!(rig.call("F -5"), Err(RigError::Rejected(_))));
         assert_eq!(rig.freq().unwrap(), 14_074_000);
+    }
+
+    #[test]
+    fn bpq_emulator_without_levels() {
+        let fake = FakeRigctld::start();
+        fake.state_mut(|s| s.bpq = true);
+        let mut rig = Rigctld::connect(&fake.addr()).unwrap();
+        assert_eq!(rig.freq().unwrap(), 14_074_000);
+        assert_eq!(rig.power(), Err(RigError::Unsupported));
+        assert_eq!(rig.set_power(50), Err(RigError::Unsupported));
+        rig.set_ptt(true).unwrap();
+        assert!(fake.state().ptt);
+        rig.set_ptt(false).unwrap();
+        assert!(!fake.state().ptt);
+        assert_eq!(rig.mode().unwrap().name, "PKTUSB");
     }
 
     #[test]

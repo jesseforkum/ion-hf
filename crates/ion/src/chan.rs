@@ -36,6 +36,10 @@ pub struct ChannelMeas {
     pub doppler_hz: f32,
     /// Effective SNR, dB in 2.4 kHz (EESM).
     pub eff_snr_db: f32,
+    /// The burst's carrier against ours, Hz, and its sender's sample clock
+    /// against ours, parts per million.
+    pub freq_hz: f32,
+    pub clock_ppm: f32,
     /// Raw statistics behind the numbers above, for calibration tests:
     /// OFDM [ρ over a pilot period, ρ over one symbol, PDP span (ms, with
     /// the single path), fading amount]; MFSK [ρ over half a window, ISI
@@ -52,6 +56,8 @@ impl ChannelMeas {
             delay_ms: f32::NAN,
             doppler_hz: f32::NAN,
             eff_snr_db: snr_db,
+            freq_hz: f32::NAN,
+            clock_ppm: f32::NAN,
             raw: [f32::NAN; 4],
         }
     }

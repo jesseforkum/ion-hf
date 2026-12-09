@@ -65,6 +65,8 @@ pub struct App {
     /// Sound cards for Setup: read in the background (slow on some systems), once and on Rescan.
     audio_devices: Option<(Vec<String>, Vec<String>)>,
     audio_scan: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<String>)>>,
+    /// Serial ports for Setup, read once and on Rescan.
+    serial_ports: Option<Vec<String>>,
     pub waterfall: Waterfall,
     /// Setup is showing.
     pub setup: bool,
@@ -100,6 +102,45 @@ pub struct App {
     next_shot: f64,
     /// Seconds between `--shots` screenshots.
     pub shot_every: f64,
+}
+
+/// What a modem is told at start, with a window or without one.
+pub fn start_modem(cfg: &Config, loopback: bool, engine: &Sender<Msg>, threads: &Threads, spectrum: bool) {
+    let _ = engine.send(Msg::Ion(Some(threads.ion.audio.clone())));
+    let _ = engine.send(Msg::Spectrum(spectrum));
+    let cmds = &threads.ion.cmds;
+    let _ = cmds.send(IonCmd::SetCall(cfg.call.clone()));
+    let _ = cmds.send(IonCmd::SetOfdmDb(cfg.ofdm_db));
+    let _ = cmds.send(IonCmd::SetGear(cfg.gear.link()));
+    let _ = cmds.send(IonCmd::SetBurstClip(cfg.clipper == Clipper::Burst));
+    let _ = cmds.send(IonCmd::SetStream(cfg.stream));
+    let _ = cmds.send(IonCmd::SetAutoNarrow(cfg.auto_narrow));
+    let _ = cmds.send(IonCmd::Record(
+        cfg.record.then(|| crate::logbook::Logbook::dir().join("sessions")),
+    ));
+    let _ = cmds.send(IonCmd::SetCwId(cfg.cw_id));
+    let _ = cmds.send(IonCmd::NetStore(Some(Config::dir().join("nets").join("objects"))));
+    if loopback && let Some(lb) = threads.radio.ctl.loopback() {
+        // The simulated station "LOOP" answers calls and echoes text.
+        let _ = lb.send(LoopCmd::IonPeer(true));
+    }
+}
+
+/// A burst as the log words it.
+pub fn burst_line(r: &crate::history::Row) -> (Kind, String) {
+    let snr = r.snr.map_or(String::new(), |v| format!(" {v:+.0} dB"));
+    let lost = if r.lost > 0 {
+        format!(" lost {}", r.lost)
+    } else {
+        String::new()
+    };
+    let secs = if r.tx {
+        format!(" {:.1} s", r.secs)
+    } else {
+        String::new()
+    };
+    let kind = if r.tx { Kind::Tx } else { Kind::Rx };
+    (kind, format!("{}{snr}{lost}{secs}", r.what))
 }
 
 /// Lines the Net keeps.
@@ -144,20 +185,7 @@ impl App {
         spectrum_return: Sender<Vec<f32>>,
         threads: Threads,
     ) -> Self {
-        let _ = engine.send(Msg::Ion(Some(threads.ion.audio.clone())));
-        let _ = engine.send(Msg::Spectrum(cfg.waterfall));
-        let cmds = &threads.ion.cmds;
-        let _ = cmds.send(IonCmd::SetCall(cfg.call.clone()));
-        let _ = cmds.send(IonCmd::SetOfdmDb(cfg.ofdm_db));
-        let _ = cmds.send(IonCmd::SetGear(cfg.gear.link()));
-        let _ = cmds.send(IonCmd::SetBurstClip(cfg.clipper == Clipper::Burst));
-        let _ = cmds.send(IonCmd::SetStream(cfg.stream));
-        let _ = cmds.send(IonCmd::SetCwId(cfg.cw_id));
-        let _ = cmds.send(IonCmd::NetStore(Some(Config::dir().join("nets").join("objects"))));
-        if loopback && let Some(lb) = threads.radio.ctl.loopback() {
-            // The simulated station "LOOP" answers calls and echoes text.
-            let _ = lb.send(LoopCmd::IonPeer(true));
-        }
+        start_modem(&cfg, loopback, &engine, &threads, cfg.waterfall);
         let mut app = Self {
             loopback,
             engine,
@@ -180,6 +208,7 @@ impl App {
             call_draft: None,
             audio_devices: None,
             audio_scan: None,
+            serial_ports: None,
             waterfall: Waterfall::new(),
             setup: false,
             net_view: false,
@@ -460,7 +489,12 @@ impl App {
             return;
         }
         let port = self.cfg.host_port;
-        match crate::host::spawn(port, self.threads.ion.cmds.clone(), self.threads.ui_tx.clone()) {
+        match crate::host::spawn(
+            port,
+            self.threads.ion.cmds.clone(),
+            self.threads.ui_tx.clone(),
+            self.threads.radio.levels(),
+        ) {
             Ok(h) => self.host = Some(h),
             Err(e) => self.note(format!("! host port {port}: {e}")),
         }
@@ -520,7 +554,12 @@ impl App {
         self.audio_devices.as_ref()
     }
 
+    pub fn serial_ports(&mut self) -> Vec<String> {
+        self.serial_ports.get_or_insert_with(crate::rig::serial_ports).clone()
+    }
+
     pub fn rescan_audio_devices(&mut self) {
+        self.serial_ports = None;
         if self.audio_scan.is_some() {
             return;
         }
@@ -584,19 +623,8 @@ impl App {
                 // The bursts, as History keeps them, into the log.
                 let rows = self.hist.rows.len().min(s.bursts.len());
                 for r in self.hist.rows.iter().skip(self.hist.rows.len() - rows) {
-                    let snr = r.snr.map_or(String::new(), |v| format!(" {v:+.0} dB"));
-                    let lost = if r.lost > 0 {
-                        format!(" lost {}", r.lost)
-                    } else {
-                        String::new()
-                    };
-                    let secs = if r.tx {
-                        format!(" {:.1} s", r.secs)
-                    } else {
-                        String::new()
-                    };
-                    let kind = if r.tx { Kind::Tx } else { Kind::Rx };
-                    self.logbook.push(kind, format!("{}{snr}{lost}{secs}", r.what));
+                    let (kind, line) = burst_line(r);
+                    self.logbook.push(kind, line);
                 }
                 if s.state == State::Connected {
                     self.hist.heard_peer(&s.peer.clone(), self.hist.last_here);
@@ -809,6 +837,11 @@ impl App {
         self.cmd(IonCmd::SetNarrow(on));
     }
 
+    /// A 500 Hz station: calls and answers in the narrow wave only.
+    pub fn set_bw500(&mut self, on: bool) {
+        self.cmd(IonCmd::SetBw500(on));
+    }
+
     /// What the link has on the air: on a slice level, the third the
     /// slice is in (ours as sender, the peer's pick; the peer's as
     /// receiver, ours, which its next burst follows); else the whole band.
@@ -825,6 +858,9 @@ impl App {
         };
         if l.wave == Wave::Ofdm(Guard::Slice) {
             theme::BandUse::Third(if sending { s.slot_tx } else { s.slot_rx }.min(2))
+        } else if l.wave == Wave::Ofdm(Guard::Narrow) {
+            // A 500 Hz link sits in the middle third.
+            theme::BandUse::Third(0)
         } else {
             theme::BandUse::Full
         }
@@ -834,6 +870,10 @@ impl App {
     /// name, and whether we send it.
     pub fn link_band(&self) -> Option<(f32, f32, &'static str, bool)> {
         let sending = self.link.as_ref()?.role == ion::link::Role::Sender;
+        if self.link.as_ref()?.link500 && !matches!(self.band_use(), theme::BandUse::Idle(_)) {
+            let c = ion::link::audio::CENTER_HZ;
+            return Some((c - 237.5, c + 237.5, "500", sending));
+        }
         match self.band_use() {
             theme::BandUse::Third(slot) => {
                 let c = ion::link::audio::CENTER_HZ + ion::slots::OFFSETS_HZ[slot as usize];
