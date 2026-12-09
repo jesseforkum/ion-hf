@@ -231,6 +231,7 @@ pub struct RadioThread {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     sound: Option<crate::soundcard::SoundCard>,
+    levels: Option<Arc<crate::soundcard::AudioLevels>>,
 }
 
 impl RadioThread {
@@ -240,7 +241,18 @@ impl RadioThread {
             stop,
             handle: Some(handle),
             sound: None,
+            levels: None,
         }
+    }
+
+    pub fn with_levels(mut self, levels: Arc<crate::soundcard::AudioLevels>) -> Self {
+        self.levels = Some(levels);
+        self
+    }
+
+    /// The rig thread's audio levels and PTT; None for TCI and loopback.
+    pub fn levels(&self) -> Option<Arc<crate::soundcard::AudioLevels>> {
+        self.levels.clone()
     }
 
     pub fn with_sound(mut self, sound: crate::soundcard::SoundCard) -> Self {

@@ -160,7 +160,12 @@ pub fn run(cfg: &Config, loopback: bool, mut modem: Modem, connect: Option<&str>
     if cfg.answer {
         let _ = cmds.send(IonCmd::Listen);
     }
-    let host = match crate::host::spawn(cfg.host_port, cmds.clone(), modem.threads.ui_tx.clone()) {
+    let host = match crate::host::spawn(
+        cfg.host_port,
+        cmds.clone(),
+        modem.threads.ui_tx.clone(),
+        modem.threads.radio.levels(),
+    ) {
         Ok(host) => Some(host),
         Err(e) => {
             h.note(format!("! host port {}: {e}", cfg.host_port));

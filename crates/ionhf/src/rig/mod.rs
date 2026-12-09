@@ -20,6 +20,41 @@ pub mod emu;
 pub mod rigctld;
 pub mod thread;
 
+/// Serial ports to offer in Setup. Linux: USB serial and ACM devices, and
+/// the stable names under /dev/serial/by-id (two radios with the same USB
+/// chip tell apart there).
+pub fn serial_ports() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut v: Vec<String> = serialport::available_ports()
+            .map(|ps| ps.into_iter().map(|p| p.port_name).collect())
+            .unwrap_or_default();
+        v.sort_by_key(|n| (n.len(), n.clone()));
+        v
+    }
+    #[cfg(not(windows))]
+    {
+        let list = |dir: &str, keep: &dyn Fn(&str) -> bool| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir)
+                .map(|rd| {
+                    rd.filter_map(Result::ok)
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .filter(|n| keep(n))
+                        .map(|n| format!("{dir}/{n}"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort();
+            v
+        };
+        let mut v = list("/dev/serial/by-id", &|_| true);
+        v.extend(list("/dev", &|n| {
+            n.starts_with("ttyUSB") || n.starts_with("ttyACM") || n.starts_with("cu.")
+        }));
+        v
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum RigError {
     /// The radio (or this backend) has no such control.

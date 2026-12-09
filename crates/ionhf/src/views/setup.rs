@@ -128,6 +128,7 @@ fn radio(app: &mut App, ui: &mut egui::Ui) {
         Default::default()
     };
     let mut rescan = false;
+    let ports = app.serial_ports();
     let r = &mut app.cfg.radio;
     row(ui, "radio", |ui| {
         ui.label(RichText::new("Link").color(theme::MUTED));
@@ -185,11 +186,7 @@ fn radio(app: &mut App, ui: &mut egui::Ui) {
                 }
                 ui.end_row();
                 ui.label(RichText::new("Port").color(theme::MUTED));
-                ui.add(
-                    egui::TextEdit::singleline(&mut r.port)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text("COM3"),
-                );
+                serial_port(ui, "port", &mut r.port, &ports, PORT_HINT);
                 ui.end_row();
                 ui.label(RichText::new("Baud").color(theme::MUTED));
                 ui.add(egui::DragValue::new(&mut r.baud).range(1200..=115_200));
@@ -235,6 +232,31 @@ fn radio(app: &mut App, ui: &mut egui::Ui) {
     if app.restart {
         ui.label(RichText::new("Restart to apply").color(theme::WARN));
     }
+}
+
+const PORT_HINT: &str = if cfg!(windows) { "COM3" } else { "/dev/ttyUSB0" };
+
+/// A serial port: typed, or picked from the ports found.
+fn serial_port(ui: &mut egui::Ui, id: &str, value: &mut String, ports: &[String], hint: &str) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .font(egui::TextStyle::Monospace)
+                .hint_text(hint)
+                .desired_width(ui.available_width().min(230.0) - 28.0),
+        );
+        egui::ComboBox::from_id_salt(id)
+            .selected_text("")
+            .width(16.0)
+            .show_ui(ui, |ui| {
+                if ports.is_empty() {
+                    ui.label(RichText::new("None found").color(theme::MUTED));
+                }
+                for p in ports {
+                    ui.selectable_value(value, p.clone(), p);
+                }
+            });
+    });
 }
 
 fn device(ui: &mut egui::Ui, id: &str, value: &mut String, list: &[String]) {
@@ -300,6 +322,7 @@ fn levels(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn keying(app: &mut App, ui: &mut egui::Ui) {
+    let ports = app.serial_ports();
     let r = &mut app.cfg.radio;
     let before = r.clone();
     row(ui, "keying", |ui| {
@@ -308,12 +331,29 @@ fn keying(app: &mut App, ui: &mut egui::Ui) {
             egui::ComboBox::from_id_salt("ptt")
                 .selected_text(r.ptt.name())
                 .show_ui(ui, |ui| {
-                    for p in [PttMethod::Cat, PttMethod::Rts, PttMethod::Dtr, PttMethod::Vox] {
+                    for p in [
+                        PttMethod::Cat,
+                        PttMethod::Rts,
+                        PttMethod::Dtr,
+                        PttMethod::Vox,
+                        PttMethod::Host,
+                    ] {
                         ui.selectable_value(&mut r.ptt, p, p.name());
                     }
                 });
         });
         ui.end_row();
+        if matches!(r.ptt, PttMethod::Rts | PttMethod::Dtr) && r.backend != Backend::Tci {
+            // Empty: the line on the CAT port.
+            let hint = if matches!(r.backend, Backend::Icom | Backend::Cat) {
+                "CAT port"
+            } else {
+                PORT_HINT
+            };
+            ui.label(RichText::new("PTT port").color(theme::MUTED));
+            serial_port(ui, "ptt_port", &mut r.ptt_port, &ports, hint);
+            ui.end_row();
+        }
         // Only Kenwood CAT and Hamlib tell the radio which input to key.
         let picks_input = r.ptt == PttMethod::Cat
             && (r.backend == Backend::Rigctld

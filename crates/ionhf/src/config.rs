@@ -299,6 +299,9 @@ pub enum PttMethod {
     Rts,
     Dtr,
     Vox,
+    /// The program on the host port keys the radio on `PTT ON` (BPQ's
+    /// `PTT CAT`, as with VARA).
+    Host,
 }
 
 impl PttMethod {
@@ -308,6 +311,7 @@ impl PttMethod {
             PttMethod::Rts => "RTS",
             PttMethod::Dtr => "DTR",
             PttMethod::Vox => "VOX (none)",
+            PttMethod::Host => "Host",
         }
     }
 }

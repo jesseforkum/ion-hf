@@ -314,7 +314,14 @@ fn wait(stop: &AtomicBool, d: Duration) -> bool {
 /// Opens the two ports and serves one host at a time. Ports another
 /// program holds (an Ion still closing, say) are tried again until they
 /// are free or the handle is dropped.
-pub fn spawn(port: u16, ion: Sender<IonCmd>, ui: Sender<UiEvent>) -> std::io::Result<HostHandle> {
+/// `radio`: the rig thread's levels, whose PTT the host reports; without
+/// it (TCI, loopback) the host reports when Ion is on the air.
+pub fn spawn(
+    port: u16,
+    ion: Sender<IonCmd>,
+    ui: Sender<UiEvent>,
+    radio: Option<Arc<crate::soundcard::AudioLevels>>,
+) -> std::io::Result<HostHandle> {
     let stop = Arc::new(AtomicBool::new(false));
     let listening = Arc::new(AtomicBool::new(false));
     let (stop2, listening2) = (stop.clone(), listening.clone());
@@ -346,6 +353,7 @@ pub fn spawn(port: u16, ion: Sender<IonCmd>, ui: Sender<UiEvent>) -> std::io::Re
         listening2.store(true, Ordering::Relaxed);
         let _ = ui.try_send(UiEvent::Host(format!("Host 127.0.0.1:{port} / {}", port + 1)));
         let mut h = Host::new(ion.clone(), ui);
+        h.radio = radio;
         let mut kiss_tried = Instant::now();
         while !stop2.load(Ordering::Relaxed) {
             if kiss.is_none() && kiss_port.is_some() && kiss_tried.elapsed() >= BIND_RETRY_MAX {
@@ -379,6 +387,7 @@ struct Host {
     connected: Option<(String, String)>,
     last_buffer: Option<usize>,
     last_ptt: bool,
+    radio: Option<Arc<crate::soundcard::AudioLevels>>,
     last_busy: bool,
     last_state: Option<State>,
     last_snr: Option<f32>,
@@ -442,6 +451,7 @@ impl Host {
             connected: None,
             last_buffer: None,
             last_ptt: false,
+            radio: None,
             last_busy: false,
             last_state: None,
             last_snr: None,
@@ -625,6 +635,15 @@ impl Host {
         if self.waiting.is_some_and(|t| t.elapsed() >= CLEAN_WAIT) {
             self.waiting = None;
             self.say("CLEANTXBUFFER FAILED ");
+        }
+        // The rig thread's keying, at once: a host that keys the radio
+        // (BPQ's PTT CAT) has the lead before the audio to do it in.
+        if let Some(r) = &self.radio {
+            let on = r.keyed.load(Ordering::Acquire);
+            if on != self.last_ptt {
+                self.last_ptt = on;
+                self.say(if on { "PTT ON" } else { "PTT OFF" });
+            }
         }
         self.commands();
         let mut kiss_gone = false;
@@ -1191,7 +1210,7 @@ impl Host {
             self.last_buffer = Some(buffer);
             self.say(&format!("BUFFER {buffer}"));
         }
-        if s.on_air != self.last_ptt {
+        if self.radio.is_none() && s.on_air != self.last_ptt {
             self.last_ptt = s.on_air;
             self.say(if s.on_air { "PTT ON" } else { "PTT OFF" });
         }
@@ -1597,7 +1616,7 @@ mod tests {
             let blocker = TcpListener::bind(("127.0.0.1", held)).unwrap();
             let (ion, ion_rx) = crossbeam_channel::unbounded();
             let (ui, ui_rx) = crossbeam_channel::unbounded();
-            let host = spawn(port, ion, ui).unwrap();
+            let host = spawn(port, ion, ui, None).unwrap();
             std::thread::sleep(Duration::from_millis(800));
             assert!(!host.listening(), "listening beside port {held}'s holder");
             let other = if held == port { port + 1 } else { port };
@@ -1631,7 +1650,7 @@ mod tests {
         let _blocker = TcpListener::bind(("127.0.0.1", port)).unwrap();
         let (ion, _ion_rx) = crossbeam_channel::unbounded();
         let (ui, _ui_rx) = crossbeam_channel::unbounded();
-        let host = spawn(port, ion, ui).unwrap();
+        let host = spawn(port, ion, ui, None).unwrap();
         std::thread::sleep(Duration::from_millis(3_000));
         let t = Instant::now();
         drop(host);
@@ -1646,7 +1665,7 @@ mod tests {
         let port = free_port();
         let (ion, _ion_rx) = crossbeam_channel::unbounded();
         let (ui, ui_rx) = crossbeam_channel::unbounded();
-        let host = spawn(port, ion.clone(), ui.clone()).unwrap();
+        let host = spawn(port, ion.clone(), ui.clone(), None).unwrap();
         let end = Instant::now() + Duration::from_secs(5);
         while !host.listening() {
             assert!(Instant::now() < end);
@@ -1662,13 +1681,49 @@ mod tests {
             while matches!(s.read(&mut b), Ok(n) if n > 0) {}
         }
         drop((cmd, data));
-        let host = spawn(port, ion, ui).unwrap();
+        let host = spawn(port, ion, ui, None).unwrap();
         let end = Instant::now() + Duration::from_millis(500);
         while !host.listening() {
             assert!(Instant::now() < end, "port {port} not reopened");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!ui_rx.try_iter().any(|e| matches!(e, UiEvent::Warning(_))));
+    }
+
+    /// With a rig thread the host says PTT ON as the radio is keyed, not
+    /// at the next status, and PTT OFF once the over has played out.
+    #[test]
+    fn ptt_lines_follow_the_rig_thread_at_once() {
+        let port = free_port();
+        let (ion, _ion_rx) = crossbeam_channel::unbounded();
+        let (ui, _ui_rx) = crossbeam_channel::unbounded();
+        let levels = Arc::new(crate::soundcard::AudioLevels::new(1.0));
+        let host = spawn(port, ion, ui, Some(levels.clone())).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !host.listening() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut cmd = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        cmd.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut heard = String::new();
+        let mut wait_for = |want: &str| -> Duration {
+            let t = Instant::now();
+            let mut b = [0u8; 256];
+            while !heard.contains(want) {
+                assert!(t.elapsed() < Duration::from_secs(2), "no {want:?} in {heard:?}");
+                if let Ok(n) = cmd.read(&mut b) {
+                    heard.push_str(&String::from_utf8_lossy(&b[..n]));
+                }
+            }
+            t.elapsed()
+        };
+        levels.keyed.store(true, Ordering::Release);
+        let on = wait_for("PTT ON");
+        assert!(on < Duration::from_millis(120), "PTT ON after {on:?}");
+        levels.keyed.store(false, Ordering::Release);
+        wait_for("PTT OFF");
     }
 
     fn host() -> (Host, Receiver<IonCmd>) {

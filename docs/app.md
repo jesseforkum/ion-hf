@@ -6,7 +6,8 @@ Express) for links, and group chat such as Ragtime's for broadcast groups.
 Its window shows the modem; chat, files and nets belong to the programs on
 top. It drives the radio over TCI
 (ExpertSDR / SunSDR), Icom CI-V, Kenwood / Elecraft / Yaesu CAT or Hamlib
-`rigctld`, or uses a sound card alone with PTT by CAT, RTS, DTR or VOX.
+`rigctld`, or uses a sound card alone with PTT by CAT, RTS, DTR, VOX or the host
+program.
 
 ```text
 ionhf [--loopback] [--loop-snr DB] [--tci ws://host:port] [--connect CALL]
@@ -279,7 +280,17 @@ station there sets how long it calls a station that scans several
 frequencies.
 
 `PTT ON` and `PTT OFF` cover everything Ion keys, the CW ID included
-(BPQ32 keys the radio by them when it does the port's PTT).
+(BPQ32 keys the radio by them when it does the port's PTT). With a sound
+card or CAT radio they go out as the radio is keyed, before the audio,
+and `PTT OFF` once the over has played out; over TCI they follow Ion's
+status, up to 0.25 s late.
+
+**PTT by the host.** Keying > PTT > Host leaves the keying to the
+program on the host port, as VARA does for a BPQ32 port with `PTT CAT`:
+Ion keys nothing itself and plays its audio at least 150 ms after
+`PTT ON` (`HOST_PTT_LEAD_MS`; a longer Lead counts), time for the host
+to send its CAT command. With no host program connected nothing keys the
+radio.
 
 `PENDING` goes out while Ion listens and a burst that may be a call is
 coming in: a control burst in the floor waveform with its header read,
@@ -475,6 +486,14 @@ call.
   Yaesu wants 2 stop bits on its older menus.
 - The 0.2 s PTT-to-RF lead (`DEFAULT_LEAD_S`) has not been measured over
   TCI; sound-card radios set the lead under Keying.
+- RTS and DTR key the line on **PTT port**, or on the CAT port when that
+  is empty. Both port boxes list the serial ports found (on Linux USB
+  serial and ACM devices, and the stable names under `/dev/serial/by-id`,
+  which tell two radios with the same USB chip apart); Rescan reads them
+  again.
+- BPQ's Hamlib emulator answers only frequency, mode, VFO, split and PTT.
+  Ion asks it for the power level once, takes no answer in 2 s as "not
+  supported" and carries on; Drive is then set on the radio.
 
 ## Loopback
 

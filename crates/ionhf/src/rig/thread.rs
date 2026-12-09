@@ -24,6 +24,9 @@ const RETRY: Duration = Duration::from_secs(3);
 const TAIL_MAX: Duration = Duration::from_millis(300);
 /// Consecutive missed polls before the link counts as down.
 const MAX_MISSES: u32 = 3;
+/// Least silence before an over when the host keys the radio: its
+/// `PTT ON` crosses a socket and a CAT command before the radio is on.
+const HOST_PTT_LEAD_MS: u32 = 150;
 
 pub enum RigCmd {
     Ptt(bool),
@@ -98,7 +101,11 @@ pub fn spawn(
         AudioConfig {
             input: cfg.audio_in.clone(),
             output: cfg.audio_out.clone(),
-            ptt_lead_ms: cfg.ptt_lead_ms,
+            ptt_lead_ms: if cfg.ptt == PttMethod::Host {
+                cfg.ptt_lead_ms.max(HOST_PTT_LEAD_MS)
+            } else {
+                cfg.ptt_lead_ms
+            },
         },
         levels.clone(),
         rx,
@@ -125,6 +132,7 @@ pub fn spawn_with(
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
+    let shown = levels.clone();
     let handle = std::thread::Builder::new()
         .name("rig".into())
         .spawn(move || {
@@ -151,7 +159,7 @@ pub fn spawn_with(
             st.run(&cmd_rx, &stop2);
         })
         .expect("spawn rig thread");
-    RadioThread::new(RadioCtl::Rig(cmd_tx), stop, handle)
+    RadioThread::new(RadioCtl::Rig(cmd_tx), stop, handle).with_levels(shown)
 }
 
 struct Station {
@@ -342,7 +350,9 @@ impl Station {
     }
 
     fn set_ptt(&mut self, on: bool) {
-        if !on {
+        if on {
+            self.levels.keyed.store(true, Ordering::Release);
+        } else {
             if self.ptt {
                 // Let the sound card play the end of the over first.
                 let tail = self.levels.backlog().min(TAIL_MAX);
@@ -350,6 +360,7 @@ impl Station {
                     std::thread::sleep(tail + Duration::from_millis(10));
                 }
             }
+            self.levels.keyed.store(false, Ordering::Release);
             self.levels.ptt_ready.store(false, Ordering::Release);
         }
         let line = match self.cfg.ptt {
@@ -358,7 +369,7 @@ impl Station {
             _ => None,
         };
         let r: RigResult<()> = match (self.cfg.ptt, line) {
-            (PttMethod::Vox, _) => Ok(()),
+            (PttMethod::Vox | PttMethod::Host, _) => Ok(()),
             (_, Some(_)) if self.lines.is_some() => match self.line.as_mut() {
                 Some(p) => p.set(on),
                 None => Err(RigError::Link("PTT port not open".into())),
@@ -380,7 +391,7 @@ impl Station {
         match r {
             Ok(()) => {}
             Err(RigError::Unsupported) => {
-                self.warn("this radio has no CAT PTT: choose RTS, DTR or VOX in Setup".into())
+                self.warn("this radio has no CAT PTT: choose RTS, DTR, VOX or Host in Setup".into())
             }
             Err(e) => {
                 self.warn(format!("PTT {}: {e}", if on { "on" } else { "off" }));
@@ -634,6 +645,28 @@ mod tests {
         h.thread.stop();
     }
 
+    /// The host keys the radio: Ion keys nothing, and the keyed flag the
+    /// host reports goes up and down.
+    #[test]
+    fn host_ptt_keys_nothing_and_raises_the_flag() {
+        let port = EmuPort::new(CivEmu::new(0x94));
+        let cfg = RadioSettings {
+            ptt: PttMethod::Host,
+            ..icom()
+        };
+        let mut h = harness(cfg, civ_opener(port.clone()), None);
+        h.wait_info(|i| i.connected);
+        h.thread.ctl.ptt(true);
+        h.wait_info(|i| i.ptt);
+        assert!(h.levels.keyed.load(Ordering::Acquire));
+        assert!(h.levels.ptt_ready.load(Ordering::Acquire));
+        assert!(!port.with(|e| e.ptt || e.rts || e.dtr));
+        h.thread.ctl.ptt(false);
+        h.wait_info(|i| !i.ptt);
+        assert!(!h.levels.keyed.load(Ordering::Acquire));
+        h.thread.stop();
+    }
+
     #[test]
     fn cat_radio_without_power_control_greys_out_drive() {
         let port = EmuPort::new(CatEmu::new(cat::Brand::Yaesu));
@@ -664,7 +697,7 @@ mod tests {
         let mut h = harness(cfg, Box::new(|| Ok(Box::new(NoRig) as Box<dyn Rig>)), None);
         h.wait_info(|i| i.connected);
         h.thread.ctl.ptt(true);
-        h.wait_warning("RTS, DTR or VOX");
+        h.wait_warning("RTS, DTR, VOX or Host");
         h.thread.ctl.ptt(false);
         h.thread.stop();
     }

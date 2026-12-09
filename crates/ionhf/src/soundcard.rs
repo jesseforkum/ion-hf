@@ -36,6 +36,9 @@ pub struct AudioLevels {
     /// TX audio may flow. Until then the engine's TX audio waits in its
     /// ring, so a slow CAT round trip cannot cost the start of an over.
     pub ptt_ready: AtomicBool,
+    /// The rig thread's PTT, for the host's `PTT ON` / `PTT OFF`: up
+    /// before the radio is keyed, down once the over has played out.
+    pub keyed: AtomicBool,
 }
 
 impl AudioLevels {
@@ -44,6 +47,7 @@ impl AudioLevels {
             tx_gain: tx_gain.clamp(0.0, 1.0),
             backlog_us: AtomicU64::new(0),
             ptt_ready: AtomicBool::new(false),
+            keyed: AtomicBool::new(false),
         }
     }
 

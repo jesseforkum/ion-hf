@@ -65,6 +65,8 @@ pub struct App {
     /// Sound cards for Setup: read in the background (slow on some systems), once and on Rescan.
     audio_devices: Option<(Vec<String>, Vec<String>)>,
     audio_scan: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<String>)>>,
+    /// Serial ports for Setup, read once and on Rescan.
+    serial_ports: Option<Vec<String>>,
     pub waterfall: Waterfall,
     /// Setup is showing.
     pub setup: bool,
@@ -206,6 +208,7 @@ impl App {
             call_draft: None,
             audio_devices: None,
             audio_scan: None,
+            serial_ports: None,
             waterfall: Waterfall::new(),
             setup: false,
             net_view: false,
@@ -486,7 +489,12 @@ impl App {
             return;
         }
         let port = self.cfg.host_port;
-        match crate::host::spawn(port, self.threads.ion.cmds.clone(), self.threads.ui_tx.clone()) {
+        match crate::host::spawn(
+            port,
+            self.threads.ion.cmds.clone(),
+            self.threads.ui_tx.clone(),
+            self.threads.radio.levels(),
+        ) {
             Ok(h) => self.host = Some(h),
             Err(e) => self.note(format!("! host port {port}: {e}")),
         }
@@ -546,7 +554,12 @@ impl App {
         self.audio_devices.as_ref()
     }
 
+    pub fn serial_ports(&mut self) -> Vec<String> {
+        self.serial_ports.get_or_insert_with(crate::rig::serial_ports).clone()
+    }
+
     pub fn rescan_audio_devices(&mut self) {
+        self.serial_ports = None;
         if self.audio_scan.is_some() {
             return;
         }

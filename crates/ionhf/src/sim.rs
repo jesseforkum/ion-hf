@@ -203,7 +203,7 @@ impl Band {
                 .spawn(move || engine.run())
                 .expect("spawn dsp thread");
             let _ = msg_tx.send(Msg::Ion(Some(ion.audio.clone())));
-            let host = crate::host::spawn(port, ion.cmds.clone(), ui_tx.clone())
+            let host = crate::host::spawn(port, ion.cmds.clone(), ui_tx.clone(), None)
                 .map_err(|e| format!("station {i} port {port}: {e}"))?;
             std::thread::Builder::new()
                 .name(format!("log{i}"))

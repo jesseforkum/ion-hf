@@ -380,6 +380,9 @@ pub struct RigctldState {
     /// The last PTT-on was `T 3` (data); with `no_data_ptt` that is refused.
     pub data_ptt: bool,
     pub no_data_ptt: bool,
+    /// As BPQ's Hamlib emulator: no answer at all to a command other
+    /// than f, m, t, v, s, F, M and T.
+    pub bpq: bool,
 }
 
 /// A `rigctld` stand-in speaking the extended response protocol on
@@ -405,6 +408,7 @@ impl FakeRigctld {
             no_power: false,
             data_ptt: false,
             no_data_ptt: false,
+            bpq: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let conns = Arc::new(Mutex::new(Vec::new()));
@@ -470,6 +474,9 @@ fn serve(s: TcpStream, state: Arc<Mutex<RigctldState>>) {
         let cmd = line.trim().trim_start_matches('+');
         let mut st = state.lock().unwrap();
         let words: Vec<&str> = cmd.split_whitespace().collect();
+        if st.bpq && !matches!(words.first(), Some(&("f" | "m" | "t" | "v" | "s" | "F" | "M" | "T"))) {
+            continue;
+        }
         let reply = match words.as_slice() {
             ["f"] => format!("get_freq:\nFrequency: {}\nRPRT 0\n", st.freq),
             ["F", hz] => match hz.parse::<i64>() {
