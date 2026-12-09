@@ -259,11 +259,20 @@ fn serial_port(ui: &mut egui::Ui, id: &str, value: &mut String, ports: &[String]
     });
 }
 
+/// A sound device as Setup shows it: a PipeWire device by its description.
+fn device_label(name: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(l) = crate::pipewire::label(name) {
+        return l;
+    }
+    name.to_string()
+}
+
 fn device(ui: &mut egui::Ui, id: &str, value: &mut String, list: &[String]) {
     let shown = if value.is_empty() {
         "Default".to_string()
     } else {
-        value.clone()
+        device_label(value)
     };
     egui::ComboBox::from_id_salt(id)
         .selected_text(shown)
@@ -271,7 +280,7 @@ fn device(ui: &mut egui::Ui, id: &str, value: &mut String, list: &[String]) {
         .show_ui(ui, |ui| {
             ui.selectable_value(value, String::new(), "Default");
             for d in list {
-                ui.selectable_value(value, d.clone(), d);
+                ui.selectable_value(value, d.clone(), device_label(d));
             }
         });
 }

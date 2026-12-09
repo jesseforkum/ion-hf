@@ -491,6 +491,14 @@ call.
   serial and ACM devices, and the stable names under `/dev/serial/by-id`,
   which tell two radios with the same USB chip apart); Rescan reads them
   again.
+- Linux with PipeWire: PipeWire holds the sound cards, so ALSA alone
+  offers only `pipewire` and `default` (its default device). Ion lists
+  each PipeWire sink and source under In and Out by its description: at
+  start it writes an ALSA device for each (`alsa-pipewire.conf` in the
+  settings folder, pipewire-alsa's `playback_node` / `capture_node`) and
+  adds that file to `ALSA_CONFIG_PATH`. Rescan reads PipeWire's devices
+  again. Needs `pw-dump` and pipewire-alsa; tried in WSL's Debian 12 with
+  PipeWire 0.3.65 and two virtual devices, not yet with USB radios.
 - BPQ's Hamlib emulator answers only frequency, mode, VFO, split and PTT.
   Ion asks it for the power level once, takes no answer in 2 s as "not
   supported" and carries on; Drive is then set on the radio.

@@ -181,8 +181,20 @@ pub fn list_devices() -> (Vec<String>, Vec<String>) {
         it.map(|ds| ds.filter_map(|d| d.name().ok()).collect())
             .unwrap_or_default()
     }
+    #[cfg(target_os = "linux")]
+    crate::pipewire::refresh();
     let host = cpal::default_host();
-    (names(host.input_devices()), names(host.output_devices()))
+    let (ins, outs) = (names(host.input_devices()), names(host.output_devices()));
+    // Each PipeWire PCM is one direction, though ALSA opens it both ways.
+    #[cfg(target_os = "linux")]
+    let (ins, outs) = {
+        let drop_prefix = |v: Vec<String>, p: &str| v.into_iter().filter(|n| !n.starts_with(p)).collect::<Vec<_>>();
+        (
+            drop_prefix(ins, crate::pipewire::OUT_PREFIX),
+            drop_prefix(outs, crate::pipewire::IN_PREFIX),
+        )
+    };
+    (ins, outs)
 }
 
 /// Running sound-card audio. Dropping it stops the streams.

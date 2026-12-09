@@ -27,6 +27,8 @@ mod net_log;
 mod panel;
 #[cfg(test)]
 mod pipeline_tests;
+#[cfg(target_os = "linux")]
+mod pipewire;
 mod plot;
 mod radio;
 mod resample;
@@ -288,6 +290,8 @@ fn overrides(args: &Args, threads: &app::Threads) {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    pipewire::prepare();
     let headless = std::env::args().any(|a| a == "--headless");
     if headless {
         headless::attach_console();
