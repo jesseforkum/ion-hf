@@ -233,7 +233,10 @@ answered after it.
 
 `DATA2G ON` (answered `OK`; off with `DATA2G OFF` or when the command
 client leaves) is how a client made for Data2G's host (Ragtime) says it
-knows that host's extensions (Data2G's `docs/arq.md` §9). Without it
+knows that host's extensions (Data2G's `docs/arq.md` §9). `IONHF ON` and
+`IONHF OFF` are the same, for a client that wants to know it has Ion:
+Data2G's host answers them `WRONG`, and the client can then send
+`DATA2G ON`. Without either
 `TIMEOUT`, `TXPOWER` and `CLEANTXBUFFER n` are answered `WRONG`, and
 everything else is as above. With it:
 

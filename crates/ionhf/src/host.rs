@@ -71,7 +71,9 @@
 //! host offsets, then `CLEANTXBUFFER SETTLED` (Data2G PR #118); data
 //! written before `CONNECTED` is dropped; `TIMEOUT [s]` gets or sets the
 //! link idle close and `TXPOWER [dB]` the output level below the
-//! operator's drive (Data2G PR #122; never above it).
+//! operator's drive (Data2G PR #122; never above it). `IONHF ON` and
+//! `OFF` are the same; a client that asks with them first can tell Ion
+//! from Data2G, whose host answers `WRONG`.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -833,7 +835,7 @@ impl Host {
                 }
                 self.relisten();
             }
-            ["DATA2G", on @ ("ON" | "OFF")] => {
+            ["DATA2G" | "IONHF", on @ ("ON" | "OFF")] => {
                 self.data2g = *on == "ON";
                 if !self.data2g {
                     self.limbo = None;
@@ -1831,6 +1833,13 @@ mod tests {
         h.client_gone();
         assert_eq!(sent_db(&rx), [-6.0, 0.0]);
         assert_eq!(lines(&mut h, &["DATA2G ON", "TXPOWER"]), ["OK", "TXPOWER 0.0"]);
+    }
+
+    #[test]
+    fn ionhf_on_is_data2g_on() {
+        let (mut h, _rx) = host();
+        let said = lines(&mut h, &["IONHF ON", "TXPOWER", "IONHF OFF", "TXPOWER", "IONHF"]);
+        assert_eq!(said, ["OK", "TXPOWER 0.0", "OK", "WRONG", "WRONG"]);
     }
 
     /// BW500 makes Ion a 500 Hz station until a wide mode is asked for or
