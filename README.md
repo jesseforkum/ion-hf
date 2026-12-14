@@ -45,10 +45,18 @@ Windows, macOS, Debian and Linux packages are on the
 `packaging/README.txt` has the run instructions, where the settings live,
 and the portable mode.
 
-To build from source with stable Rust:
+To build from source with Rust 1.95 or newer:
 
 ```text
 cargo build --release -p ionhf
+```
+
+Ubuntu's versioned Rust packages (`rustc-1.97`, `cargo-1.97`) install to
+`/usr/lib/rust-1.97/bin`; put that directory first on `PATH`, or cargo runs
+the older default `rustc`:
+
+```text
+PATH=/usr/lib/rust-1.97/bin:$PATH cargo build --release -p ionhf
 ```
 
 The binary is `target/release/ionhf` (`ionhf.exe` on Windows). On Linux,

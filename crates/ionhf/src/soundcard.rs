@@ -6,7 +6,7 @@
 //! when a device goes away (USB unplugged, radio switched off).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,9 @@ use crate::resample::FracResampler;
 
 const RATE: u32 = 48_000;
 /// TX audio kept queued at the device: short, so PTT-off follows the
-/// engine's end of over closely.
+/// engine's end of over closely. A device that takes more per callback gets
+/// two of its periods and a tick, or each callback ends in silence
+/// (PipeWire often asks for 2048 frames, 43 ms at 48 kHz).
 const PLAY_AHEAD_MS: u32 = 30;
 const TICK: Duration = Duration::from_millis(5);
 const RETRY: Duration = Duration::from_secs(2);
@@ -76,6 +78,7 @@ pub struct Pump {
     up: FracResampler,
     down: FracResampler,
     out_rate: u32,
+    period: usize,
     lead: usize,
     lead_left: usize,
     was_keyed: bool,
@@ -99,6 +102,7 @@ impl Pump {
             up: FracResampler::new(RATE, RATE),
             down: FracResampler::new(RATE, RATE),
             out_rate: RATE,
+            period: 0,
             lead: 0,
             lead_left: 0,
             was_keyed: false,
@@ -114,10 +118,22 @@ impl Pump {
         self.down = FracResampler::new(RATE, out_rate);
         self.out_rate = out_rate;
         self.lead = (out_rate as u64 * ptt_lead_ms as u64 / 1000) as usize;
+        self.period = 0;
+    }
+
+    /// The most frames the output device has asked for in one callback.
+    pub fn set_period(&mut self, frames: usize) {
+        self.period = frames;
+    }
+
+    fn play_ahead(&self, capacity: usize) -> usize {
+        let floor = (self.out_rate * PLAY_AHEAD_MS / 1000) as usize;
+        let tick = (self.out_rate as u128 * TICK.as_micros() / 1_000_000) as usize;
+        floor.max(2 * self.period + tick).min(capacity)
     }
 
     /// One pass: everything captured goes to the engine; the device output
-    /// is topped up to [`PLAY_AHEAD_MS`] while keyed.
+    /// is topped up to [`Self::play_ahead`] while keyed.
     pub fn run(&mut self, cap: &mut Consumer<f32>, play: &mut Producer<f32>) {
         self.narrow.clear();
         self.narrow.resize(cap.slots(), 0.0);
@@ -136,7 +152,7 @@ impl Pump {
         self.was_keyed = keyed;
         let queued = play.buffer().capacity() - play.slots();
         if keyed {
-            let target = (self.out_rate * PLAY_AHEAD_MS / 1000) as usize;
+            let target = self.play_ahead(play.buffer().capacity());
             let mut need = target.saturating_sub(queued);
             let silence = need.min(self.lead_left);
             if silence > 0 {
@@ -283,6 +299,7 @@ fn run(
         match streams.as_mut() {
             Some(s) => {
                 let before = s.cap.slots();
+                pump.set_period(s.period.load(Ordering::Relaxed));
                 pump.run(&mut s.cap, &mut s.play);
                 if before > 0 {
                     s.last_input = Instant::now();
@@ -323,6 +340,7 @@ struct Streams {
     in_name: String,
     out_name: String,
     lost: Arc<AtomicBool>,
+    period: Arc<AtomicUsize>,
     last_input: Instant,
 }
 
@@ -399,6 +417,7 @@ impl Streams {
         let (cap_tx, cap) = RingBuffer::<f32>::new(in_rate as usize / 2);
         let (play, play_rx) = RingBuffer::<f32>::new(out_rate as usize / 5);
         let lost = Arc::new(AtomicBool::new(false));
+        let period = Arc::new(AtomicUsize::new(0));
 
         let in_format = in_cfg.sample_format();
         let in_stream = match in_format {
@@ -411,10 +430,18 @@ impl Streams {
         .map_err(|e| format!("{in_name}: {e}"))?;
         let out_format = out_cfg.sample_format();
         let out_stream = match out_format {
-            cpal::SampleFormat::F32 => build_output::<f32>(&output, out_cfg.into(), play_rx, lost.clone()),
-            cpal::SampleFormat::I16 => build_output::<i16>(&output, out_cfg.into(), play_rx, lost.clone()),
-            cpal::SampleFormat::I32 => build_output::<i32>(&output, out_cfg.into(), play_rx, lost.clone()),
-            cpal::SampleFormat::U16 => build_output::<u16>(&output, out_cfg.into(), play_rx, lost.clone()),
+            cpal::SampleFormat::F32 => {
+                build_output::<f32>(&output, out_cfg.into(), play_rx, lost.clone(), period.clone())
+            }
+            cpal::SampleFormat::I16 => {
+                build_output::<i16>(&output, out_cfg.into(), play_rx, lost.clone(), period.clone())
+            }
+            cpal::SampleFormat::I32 => {
+                build_output::<i32>(&output, out_cfg.into(), play_rx, lost.clone(), period.clone())
+            }
+            cpal::SampleFormat::U16 => {
+                build_output::<u16>(&output, out_cfg.into(), play_rx, lost.clone(), period.clone())
+            }
             f => Err(format!("unsupported output format {f:?}")),
         }
         .map_err(|e| format!("{out_name}: {e}"))?;
@@ -430,6 +457,7 @@ impl Streams {
             in_name,
             out_name,
             lost,
+            period,
             last_input: Instant::now(),
         })
     }
@@ -472,6 +500,7 @@ fn build_output<T>(
     config: cpal::StreamConfig,
     mut play: Consumer<f32>,
     lost: Arc<AtomicBool>,
+    period: Arc<AtomicUsize>,
 ) -> Result<cpal::Stream, String>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
@@ -481,6 +510,7 @@ where
         .build_output_stream(
             &config,
             move |data: &mut [T], _| {
+                period.fetch_max(data.len() / channels, Ordering::Relaxed);
                 for frame in data.chunks_mut(channels) {
                     let x = play.pop().unwrap_or(0.0).clamp(-1.0, 1.0);
                     frame.fill(<T as cpal::FromSample<f32>>::from_sample_(x));
@@ -545,6 +575,28 @@ mod tests {
             v.truncate(got);
             v
         }
+    }
+
+    #[test]
+    fn a_long_device_period_plays_without_gaps() {
+        let mut b = bench(48_000, 48_000, 0);
+        b.pump.set_period(2048);
+        b.shared.keyed.store(true, Ordering::Release);
+        push_slice(&mut b.eng_tx, &vec![0.8; 40_000]);
+        let mut played = Vec::new();
+        let mut due = 0;
+        for _ in 0..100 {
+            b.run();
+            due += 240; // 5 ms at 48 kHz
+            if due >= 2048 {
+                due -= 2048;
+                let got = b.device_plays(2048);
+                assert_eq!(got.len(), 2048);
+                played.extend(got);
+            }
+        }
+        assert!(played.len() > 20_000);
+        assert!(played.iter().all(|x| (x - 0.4).abs() < 1e-6));
     }
 
     #[test]
