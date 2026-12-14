@@ -31,9 +31,9 @@ for links and group chat such as Ragtime's for broadcast groups.
 
 ## Status
 
-Alpha. Ion made its first contacts on the air in October 2026 and did
-well. The results in `docs/` are still measured in simulation (Watterson
-channels and a port of the IONOS SIM channel simulator). More on-air
+Beta. Ion has been on the air since October 2026. The results in
+`docs/` are measured in simulation (Watterson channels and a port of the
+IONOS SIM channel simulator), which has tracked on-air results well. More on-air
 testers are wanted: see [docs/acoustic-test.md](docs/acoustic-test.md)
 for a first test without radios.
 

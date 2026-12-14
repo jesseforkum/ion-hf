@@ -1,14 +1,17 @@
-**Alpha.** Ion HF has made its first contacts on the air, and its measured results still come from simulation. It is released for on-air testing; expect rough edges and changes that break compatibility between versions.
+**Beta.** Ion HF has been on the air since October 2026, and its measured results come from simulation (Watterson channels and a port of the IONOS SIM channel simulator), which has tracked on-air results well. The link protocol works with alpha.6; Ion Net and 500 Hz links need beta 1 at every station.
 
 ## New in this version
 
-- **Stream gear for big transfers at low S:N.** A large transfer on a weak or fading link goes as a continuous stream of coded periods, answered by short tones, instead of burst-by-burst ARQ: in simulation 1.4–1.9× faster on large transfers around 0 dB, and never more than 2% slower on transfers of about 10 minutes or more (it takes a few minutes to pay back its start). Short exchanges stay on ARQ. Used only when both stations are alpha.6; `stream = false` in `ionhf.toml` (or `--stream off`) turns it off.
-- **Lifeline.** When a link fades below Ion's slowest MFSK level, both ends hold it in a slow 337 Hz MFSK mode (heard from about −20 dB) instead of retrying until a timer gives up, pick up again without reconnecting when the band comes back, and after 15 minutes of hold close by agreement with a reason the host program can act on (with `DATA2G ON`, `DISCONNECTED LINK_FAILED weak path`). Same power as Ion's other MFSK. Used only when both stations are alpha.6.
-- **Clipper setting (experimental).** Setup › Clipper: *Classic* (the default, as alpha.5) or *Burst*, Data2G's whole-burst clipper by Andrew Rodland, KC2G: 1–2.4 dB more average power at the same peak, about 1.25× faster in simulation from 0 dB up, eased on fast-fading paths. It switches from the next burst. Both stations should use the same setting. Peaks, MFSK and CW are unchanged.
-- **Safer transmit.** If the radio or sound card stops taking audio, Ion now unkeys within about 2 seconds and says so in the log, where alpha.5 could stay keyed and silent until its 15-second watchdog.
-- **CW ID** after broadcasts and after a call that was given up.
-- **Host ports** wait for a port that is still busy (for example right after restarting Ion) instead of failing; Setup shows *Waiting*.
-- 16QAM and 64QAM bursts decode more reliably (a fix in how the receiver allows for clipping distortion).
+- **500 Hz links.** A second ladder in a narrow MFSK and OFDM for a 500 Hz filter, chosen by the calling station: the host's `BW500`, or **500 Hz** in the app. Both stations must be set to 500 Hz; a 2.45 kHz station does not hear a 500 Hz call.
+- **Ion Net.** Directed nets with net control and members: check-ins, traffic, announcements and files, a net log saved as it goes (text, CSV and ICS-309), and a Net screen. Protocol 3; every station needs beta 1.
+- **Headless mode.** `ionhf --headless` runs the modem with no window, for a gateway or BBS. `ionhf TCPIP <host> <port>` starts it the way RMS Trimode starts a VARA modem.
+- **Session recorder.** Each link leaves a record in `logs/sessions`: the settings, every burst sent and heard with its level, SNR, delay and Doppler, and the totals. No payload is kept. `ionhf --report FILE [FILE]` sums one up, or pairs the records of both stations. `record = false` turns it off.
+- **Keying.** PTT by the host program, a separate PTT port for RTS/DTR in Setup, and BPQ's Hamlib emulator as a radio.
+- **Linux with PipeWire.** Sound cards are listed by name, and transmit audio no longer breaks up when PipeWire asks for more than 30 ms of audio at a time.
+- **Host interface.** Data2G's `TIMEOUT`, `TXPOWER` (reduce-only), `CLEANTXBUFFER` and `RETRIES`; `PENDING` for scanners; `IONHF ON`, the same as `DATA2G ON`, so a host program can tell Ion from Data2G.
+- **QRM.** A steady carrier in the band no longer spreads its noise across the receiver. A link can narrow to a slice of the band around QRM; it is off by default (`auto_narrow`), because on real radios it narrowed clean links.
+- **Link fixes from the air.** One odd burst no longer moves the link's level; a QAM burst wiped by a fade is sent again fresh; broadcasts wait for both stations' IDs.
+- A waterfall switch in Setup, and a CW ID setting.
 
 ## Download
 
@@ -32,7 +35,7 @@ The builds are not signed:
 2. Try it without a radio first: `ionhf --loopback --connect LOOP` calls a simulated station that sends back what it receives; or point a host program at Ion with `--loopback` and connect to `LOOP`.
 3. On the air, Ion sends a CW ID at the end of every link and every 9.5 minutes during one. *Esc* or *Abort* stops transmitting at any time.
 
-Ion answers calls on its own while no link is up. Alpha.6 works with alpha.5 stations; the stream gear and the lifeline need alpha.6 at both ends.
+Ion answers calls on its own while no link is up. Beta 1 links with alpha.6 stations; Ion Net and 500 Hz links need beta 1 at both ends.
 
 ## Report problems
 
