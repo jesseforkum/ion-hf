@@ -172,6 +172,18 @@ impl Open {
             let _ = writeln!(self.out, "{line}");
         }
     }
+
+    fn step(&mut self, s: &IonStatus, bursts: impl Iterator<Item = Burst>, now: f64) {
+        for b in bursts {
+            self.write(&Rec::Burst(b));
+        }
+        self.linked_s = self.linked_s.max(s.connected_s);
+        let l = link(s, now);
+        if self.last.as_ref().is_none_or(|p| Link { t: now, ..p.clone() } != l) {
+            self.write(&Rec::Link(l.clone()));
+            self.last = Some(l);
+        }
+    }
 }
 
 pub struct Recorder {
@@ -187,6 +199,10 @@ impl Recorder {
             open: None,
             before: VecDeque::new(),
         }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
     }
 
     /// The status as the engine sends it out, at `now` on its clock.
@@ -212,18 +228,24 @@ impl Recorder {
             }
             return None;
         };
-        for b in bursts {
-            o.write(&Rec::Burst(b));
-        }
-        o.linked_s = o.linked_s.max(s.connected_s);
-        let l = link(s, now);
-        if o.last.as_ref().is_none_or(|p| Link { t: now, ..p.clone() } != l) {
-            o.write(&Rec::Link(l.clone()));
-            o.last = Some(l);
-        }
+        o.step(s, bursts, now);
         if up {
             return None;
         }
+        self.end(s, utc)
+    }
+
+    /// The link's node is about to be replaced: its record closes on the
+    /// status as it stands, whose totals the next one no longer has.
+    pub fn close(&mut self, s: &IonStatus, now: f64) -> Option<String> {
+        let utc = Utc::now();
+        let o = self.open.as_mut()?;
+        o.step(s, s.bursts.iter().map(|b| burst(b, now, utc)), now);
+        self.end(s, utc)
+    }
+
+    fn end(&mut self, s: &IonStatus, utc: DateTime<Utc>) -> Option<String> {
+        let mut o = self.open.take()?;
         o.write(&Rec::End(End {
             utc,
             peer: s.peer.clone(),
@@ -241,7 +263,7 @@ impl Recorder {
             codewords_failed: s.codewords_failed,
             polls: s.polls,
         }));
-        self.open.take().map(|o| o.name)
+        Some(o.name)
     }
 
     fn begin(&mut self, call: &str, s: &IonStatus, utc: DateTime<Utc>, set: BTreeMap<String, String>) {
