@@ -599,6 +599,21 @@ impl Worker {
         self.start.elapsed().as_secs_f64()
     }
 
+    /// Before the node goes: its link's record takes its totals, and the
+    /// bursts not yet shown go out with this last status.
+    fn close_record(&mut self) {
+        if !self.recorder.as_ref().is_some_and(|r| r.is_open()) {
+            return;
+        }
+        let s = self.status_now();
+        let now = self.now();
+        if let Some(name) = self.recorder.as_mut().and_then(|r| r.close(&s, now)) {
+            self.note(format!("Ion: session record {name}"));
+        }
+        self.send_host(crate::host::HostIn::Status(Box::new(s.clone())));
+        self.event(IonEvent::Status(Box::new(s)));
+    }
+
     fn event(&self, ev: IonEvent) {
         let _ = self.ui.try_send(UiEvent::Ion(ev));
         (self.repaint)();
@@ -619,6 +634,7 @@ impl Worker {
         );
         self.node.station_mut().end_limbo();
         self.settled();
+        self.close_record();
         self.node = on_air_node(&self.call, self.gear, self.stream, self.ofdm_db, self.idle_close);
         self.node.set_plot(self.plot);
         self.node.set_own_id(self.cw_id);
