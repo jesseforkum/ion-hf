@@ -186,6 +186,8 @@ impl App {
         threads: Threads,
     ) -> Self {
         start_modem(&cfg, loopback, &engine, &threads, cfg.waterfall);
+        let logbook = Logbook::new();
+        let events = logbook.keep(events);
         let mut app = Self {
             loopback,
             engine,
@@ -196,7 +198,7 @@ impl App {
             radio: RadioInfo::default(),
             link: None,
             hist: History::new(),
-            logbook: Logbook::new(),
+            logbook,
             plots: Plots::default(),
             plot_on: false,
             lit_until: Flash::default(),
@@ -271,6 +273,18 @@ impl App {
     fn error(&mut self, text: &str) {
         self.lit_until.warn = self.now() + WARN_S;
         self.logbook.push(Kind::Error, text);
+    }
+
+    /// A line of one of the modem's events: the file has it already
+    /// ([`Logbook::keep`]).
+    fn shown(&mut self, text: &str) {
+        match text.strip_prefix("! ") {
+            Some(e) => {
+                self.lit_until.warn = self.now() + WARN_S;
+                self.logbook.view(Kind::Error, e);
+            }
+            None => self.logbook.view(Kind::Link, text),
+        }
     }
 
     /// Seconds since start.
@@ -591,7 +605,10 @@ impl App {
                     let _ = self.spectrum_return.try_send(row);
                 }
                 UiEvent::Status(s) => self.status = s,
-                UiEvent::Warning(w) => self.error(&w),
+                UiEvent::Warning(w) => {
+                    self.lit_until.warn = self.now() + WARN_S;
+                    self.logbook.view(Kind::Error, w);
+                }
                 UiEvent::Radio(info) => {
                     if let Some(d) = info.drive {
                         self.cfg.drive = d;
@@ -605,7 +622,7 @@ impl App {
                     } else if note.starts_with("Host disconnected") {
                         self.host_client = false;
                     }
-                    self.logbook.push(Kind::Host, note);
+                    self.logbook.view(Kind::Host, note);
                 }
             }
         }
@@ -624,7 +641,7 @@ impl App {
                 let rows = self.hist.rows.len().min(s.bursts.len());
                 for r in self.hist.rows.iter().skip(self.hist.rows.len() - rows) {
                     let (kind, line) = burst_line(r);
-                    self.logbook.push(kind, line);
+                    self.logbook.view(kind, line);
                 }
                 if s.state == State::Connected {
                     self.hist.heard_peer(&s.peer.clone(), self.hist.last_here);
@@ -637,14 +654,14 @@ impl App {
             }
             // With no host program attached, what a link brings has nowhere
             // to go: say how much.
-            IonEvent::Received(bytes) => self.note(format!("{} received, no host", theme::bytes(bytes.len() as u64))),
+            IonEvent::Received(bytes) => self.shown(&format!("{} received, no host", theme::bytes(bytes.len() as u64))),
             IonEvent::Plot(p) => self.plots.push(p),
             IonEvent::Net(e) => self.net_event(e),
             IonEvent::Note(text) => {
                 let text = text.strip_prefix("Ion: ").unwrap_or(&text).to_string();
                 // The state pill already says so.
                 if text != "Listening" {
-                    self.note(text);
+                    self.shown(&text);
                 }
             }
         }

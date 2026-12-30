@@ -1,16 +1,24 @@
 //! The log: every note, burst and host event, kept for the Log view and
 //! written as it happens to `logs/ionhf.log` in the settings folder
 //! ([`Config::dir`]), which rolls over to `ionhf.1.log` .. `ionhf.3.log`
-//! by size.
+//! by size. With a window, the modem's events reach the file from a thread
+//! of their own ([`Logbook::keep`]): a window that is hidden or minimised
+//! is not painted, and what waits for a frame would be written late.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{LineWriter, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
+use crossbeam_channel::Receiver;
 use eframe::egui::{self, Color32, RichText, text::LayoutJob};
+use ion::link::State;
 
 use crate::config::Config;
+use crate::engine::UiEvent;
+use crate::history::History;
+use crate::ion_engine::IonEvent;
 use crate::theme;
 
 /// Lines kept for the view (the file keeps everything).
@@ -147,9 +155,71 @@ impl LogFile {
     }
 }
 
+/// The log file, shared by the window and the thread that keeps it.
+#[derive(Clone)]
+struct LogSink(Arc<Mutex<Option<LogFile>>>);
+
+impl LogSink {
+    fn write(&self, kind: Kind, text: &str) {
+        let Ok(mut file) = self.0.lock() else { return };
+        if let Some(f) = file.as_mut() {
+            f.write(&format!(
+                "{} {:<4} {}\n",
+                chrono::Utc::now().format("%Y-%m-%d %H:%M:%SZ"),
+                kind.tag(),
+                text
+            ));
+        }
+    }
+}
+
+/// The lines the modem's events make, as the window shows them.
+struct EventLines {
+    hist: History,
+    last_state: State,
+}
+
+impl EventLines {
+    fn note(text: &str) -> (Kind, String) {
+        match text.strip_prefix("! ") {
+            Some(e) => (Kind::Error, e.to_string()),
+            None => (Kind::Link, text.to_string()),
+        }
+    }
+
+    fn of(&mut self, ev: &UiEvent) -> Vec<(Kind, String)> {
+        match ev {
+            UiEvent::Warning(w) => vec![(Kind::Error, w.clone())],
+            UiEvent::Host(note) => vec![(Kind::Host, note.clone())],
+            UiEvent::Ion(IonEvent::Status(s)) => {
+                let from = std::mem::replace(&mut self.last_state, s.state);
+                if from == State::Listening && matches!(s.state, State::Connecting | State::Connected) {
+                    self.hist.new_link();
+                }
+                self.hist.on_status(s);
+                let rows = self.hist.rows.len().min(s.bursts.len());
+                self.hist
+                    .rows
+                    .iter()
+                    .skip(self.hist.rows.len() - rows)
+                    .map(crate::app::burst_line)
+                    .collect()
+            }
+            UiEvent::Ion(IonEvent::Received(bytes)) => {
+                vec![Self::note(&format!(
+                    "{} received, no host",
+                    theme::bytes(bytes.len() as u64)
+                ))]
+            }
+            UiEvent::Ion(IonEvent::Note(text)) => vec![Self::note(text.strip_prefix("Ion: ").unwrap_or(text))],
+            _ => Vec::new(),
+        }
+    }
+}
+
 pub struct Logbook {
     lines: VecDeque<Line>,
-    file: Option<LogFile>,
+    file: LogSink,
     filter: Filter,
     search: String,
     /// The view was at its newest line when last drawn.
@@ -168,7 +238,7 @@ impl Logbook {
         };
         Logbook {
             lines: VecDeque::new(),
-            file,
+            file: LogSink(Arc::new(Mutex::new(file))),
             filter: Filter::All,
             search: String::new(),
             live: true,
@@ -180,21 +250,42 @@ impl Logbook {
         Config::dir().join("logs")
     }
 
+    /// The modem's events go to the file from a thread of this, as they
+    /// come, and on to the window, which shows their lines
+    /// ([`Logbook::view`]) when it is next painted.
+    pub fn keep(&self, events: Receiver<UiEvent>) -> Receiver<UiEvent> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let file = self.file.clone();
+        std::thread::spawn(move || {
+            let mut lines = EventLines {
+                hist: History::new(),
+                last_state: State::Idle,
+            };
+            for ev in events {
+                for (kind, text) in lines.of(&ev) {
+                    file.write(kind, &text);
+                }
+                if tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
     pub fn push(&mut self, kind: Kind, text: impl Into<String>) {
-        let now = chrono::Utc::now();
+        let text = text.into();
+        self.file.write(kind, &text);
+        self.view(kind, text);
+    }
+
+    /// A line for the view only: [`Logbook::keep`] wrote it to the file.
+    pub fn view(&mut self, kind: Kind, text: impl Into<String>) {
         let line = Line {
-            at: now.format("%H:%M:%S").to_string(),
+            at: chrono::Utc::now().format("%H:%M:%S").to_string(),
             kind,
             text: text.into(),
         };
-        if let Some(f) = &mut self.file {
-            f.write(&format!(
-                "{} {:<4} {}\n",
-                now.format("%Y-%m-%d %H:%M:%SZ"),
-                kind.tag(),
-                line.text
-            ));
-        }
         if self.lines.len() >= KEEP {
             self.lines.pop_front();
         }
@@ -344,10 +435,46 @@ impl Logbook {
 mod tests {
     use super::*;
 
+    /// The file gets an event's line when the event comes, before any
+    /// window has taken it.
+    #[test]
+    fn events_reach_the_file_without_a_frame() {
+        let dir = std::env::temp_dir().join(format!("ionhf-logbook-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = Logbook {
+            lines: VecDeque::new(),
+            file: LogSink(Arc::new(Mutex::new(Some(LogFile::open(dir.clone()).unwrap())))),
+            filter: Filter::All,
+            search: String::new(),
+            live: false,
+            jump_live: false,
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let out = b.keep(rx);
+        tx.send(UiEvent::Host("Host connected from 127.0.0.1:1".into()))
+            .unwrap();
+        tx.send(UiEvent::Ion(IonEvent::Note("Ion: calling N0ZZZ".into())))
+            .unwrap();
+        tx.send(UiEvent::Ion(IonEvent::Note("! no radio".into()))).unwrap();
+        let last = out.iter().nth(2);
+        assert!(matches!(last, Some(UiEvent::Ion(IonEvent::Note(_)))));
+        let text = std::fs::read_to_string(LogFile::path(&dir, 0)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines[0].ends_with("HOST Host connected from 127.0.0.1:1"), "{text}");
+        assert!(lines[1].ends_with("LINK calling N0ZZZ"), "{text}");
+        assert!(
+            lines[2].ends_with(&format!("{:<4} no radio", Kind::Error.tag())),
+            "{text}"
+        );
+        assert!(b.lines.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn book(lines: usize) -> Logbook {
         let mut b = Logbook {
             lines: VecDeque::new(),
-            file: None,
+            file: LogSink(Arc::new(Mutex::new(None))),
             filter: Filter::All,
             search: String::new(),
             live: false,
