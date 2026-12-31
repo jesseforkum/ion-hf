@@ -228,7 +228,7 @@ impl Station {
     /// data for [`stream::MEASURE_S`].
     pub(super) fn arq_bps(&self, now: f64) -> Option<f64> {
         let t = self.arq_time + self.arq_from.map_or(0.0, |f| (now - f).max(0.0));
-        (t >= stream::MEASURE_S).then(|| self.arq_bytes as f64 / t)
+        (t >= stream::MEASURE_S).then_some(self.arq_bytes as f64 / t)
     }
 
     /// The stream pays here: ARQ is slow (below [`stream::REGION_BPS`]),
